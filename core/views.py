@@ -9,6 +9,7 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         gym_id = self.request.query_params.get('gym_id')
+        resource_id = self.request.query_params.get('resource_id')
         user = self.request.user
 
         if gym_id:
@@ -20,5 +21,8 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
                 status='ACTIVE'
             ).exists()
             if is_staff:
-                return AuditLog.objects.filter(gym_id=gym_id).order_by('-created_at')
+                qs = AuditLog.objects.filter(gym_id=gym_id).order_by('-created_at')
+                if resource_id:
+                    qs = qs.filter(resource_id=resource_id)
+                return qs
         return AuditLog.objects.none()

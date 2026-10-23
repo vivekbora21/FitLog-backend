@@ -9,6 +9,15 @@ class Notification(UUIDTimeStampedModel):
         ('FEEDBACK_POSTED', 'Trainer Feedback Posted'),
         ('INVITATION_RECEIVED', 'Gym Invitation Received'),
         ('INVITATION_ACCEPTED', 'Gym Invitation Accepted'),
+        ('INVITATION_DECLINED', 'Gym Invitation Declined'),
+        ('INVITATION_REVOKED', 'Gym Invitation Revoked'),
+        ('MEMBER_SELF_JOINED', 'Member Self-Joined Gym'),
+        ('MEMBER_SUSPENDED', 'Gym Membership Suspended'),
+        ('MEMBER_REACTIVATED', 'Gym Membership Reactivated'),
+        ('MEMBER_REMOVED', 'Removed From Gym'),
+        ('JOIN_REQUEST_SUBMITTED', 'Join Request Submitted'),
+        ('JOIN_REQUEST_APPROVED', 'Join Request Approved'),
+        ('JOIN_REQUEST_REJECTED', 'Join Request Rejected'),
     ]
 
     recipient = models.ForeignKey(

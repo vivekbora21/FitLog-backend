@@ -1,5 +1,7 @@
+from datetime import timedelta
 from core.query_params import apply_date_range
 from django.db import transaction, IntegrityError
+from django.utils import timezone
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
@@ -313,7 +315,6 @@ class PersonalRecordViewSet(viewsets.ModelViewSet):
         reps = int(request.data.get('reps', 1))
         achieved_at = request.data.get('achieved_at')
         if not achieved_at:
-            from django.utils import timezone
             achieved_at = timezone.now().date()
 
         est_1rm = float(request.data.get('estimated_one_rep_max') or 0)

@@ -79,6 +79,40 @@ class AnalyticsAdherenceTests(TestCase):
         self.assertEqual(adherence['workout']['target'], pacing_adherence['scheduled_sessions'])
         self.assertEqual(adherence['workout']['status'], pacing_adherence['status'])
 
+    def test_calendar_shows_gap_inside_stuck_plan_as_skipped_not_upcoming(self):
+        """BUG-14: once a plan is 'stuck' on an unfinished day, every day_number from
+        current_day onward is projected onto today/future (see program_days_map's own
+        comment in views.py), leaving the real past calendar dates in between with no
+        session, no log, and no program-day entry. Those dates must not render
+        identically to genuine future days."""
+        routine = Routine.objects.create(user=self.user, name="Push Day")
+        start_date = date.today() - timedelta(days=10)
+        program = JourneyProgram.objects.create(
+            user=self.user, name="Cut 30", mode="CUT",
+            current_day=2, duration_days=30, active=True, start_date=start_date,
+        )
+        from django.utils import timezone as dj_timezone
+        day1_session = WorkoutSession.objects.create(
+            user=self.user, title='Day 1',
+            started_at=dj_timezone.make_aware(datetime.combine(start_date, time(9, 0))),
+            completed_at=dj_timezone.make_aware(datetime.combine(start_date, time(10, 0))),
+        )
+        ProgramDay.objects.create(
+            program=program, day_number=1, routine=routine, status='COMPLETED',
+            completed_session=day1_session,
+        )
+        ProgramDay.objects.create(program=program, day_number=2, routine=routine, status='UPCOMING')
+
+        response = self.client.get('/api/analytics/dashboard/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        calendar_days = response.json()['calendar_days']
+
+        gap_date = (start_date + timedelta(days=3)).isoformat()
+        self.assertEqual(calendar_days[gap_date]['status'], 'SKIPPED')
+
+        future_date = (date.today() + timedelta(days=3)).isoformat()
+        self.assertEqual(calendar_days[future_date]['status'], 'UPCOMING')
+
     def test_streak_calculation_preserves_rest_days(self):
         today = date.today()
         two_days_ago = today - timedelta(days=2)

@@ -4,6 +4,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 from users.models import User
 from workouts.models import JourneyProgram, ProgramDay
+from nutrition.models import MacroTarget
 from .models import Blueprint, TrainingSplit
 from .services.plan_generator import (
     EXPERIENCE_VOLUME_RANGES, MAJOR_MUSCLE_GROUPS, VOLUME_OUTSIDE_RANGE_CODE,
@@ -446,6 +447,20 @@ class PlanApiTests(TestCase):
         self.assertEqual(create.data['code'], 'OVERRIDE_MODE_REQUIRED')
         self.assertEqual(JourneyProgram.objects.filter(user=self.user).count(), 0)
 
+    def test_create_syncs_submitted_body_stats_onto_user_profile(self):
+        from users.models import UserProfile
+        UserProfile.objects.create(user=self.user, weight_kg=85, height_cm=180, sex='MALE', activity_level='MODERATE')
+        payload = self.valid_payload(
+            current_weight_kg=78, goal_weight_kg=74, height_cm=182, sex='FEMALE', activity_level='HIGH'
+        )
+        response = self.client.post('/api/plans/', payload, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        profile = UserProfile.objects.get(user=self.user)
+        self.assertEqual(profile.weight_kg, 78)
+        self.assertEqual(profile.height_cm, 182)
+        self.assertEqual(profile.sex, 'FEMALE')
+        self.assertEqual(profile.activity_level, 'HIGH')
+
     def test_create_persists_calorie_override_onto_journey_program(self):
         payload = self.valid_payload(calorie_override=2300, override_for_mode='CUT')
         response = self.client.post('/api/plans/', payload, format='json')
@@ -454,6 +469,11 @@ class PlanApiTests(TestCase):
         self.assertEqual(program.calorie_override, 2300)
         self.assertIsNone(program.macro_override_protein_g)
         self.assertEqual(program.target_calories, 2300)
+        target = MacroTarget.objects.get(user=self.user)
+        self.assertEqual(target.daily_calories, program.target_calories)
+        self.assertEqual(target.protein_g, program.target_protein_g)
+        self.assertEqual(target.fat_g, program.target_fat_g)
+        self.assertEqual(target.carbs_g, program.target_carbs_g)
 
     def test_create_persists_macro_override_onto_journey_program(self):
         payload = self.valid_payload(

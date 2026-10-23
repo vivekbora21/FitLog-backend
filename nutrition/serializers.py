@@ -1,6 +1,7 @@
 from django.db.models import Q
 from rest_framework import serializers
 from .models import MacroTarget, NutritionDay, MealEntry, Food
+from .targets import exercise_calories_today
 
 
 def foods_visible_to(user):
@@ -52,6 +53,17 @@ class MealEntrySerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'name': 'Enter a food name or pick a food.'})
             if attrs.get('calories') is None:
                 raise serializers.ValidationError({'calories': 'Calories are required when no food is picked.'})
+        elif 'servings' in attrs and not any(k in attrs for k in ('calories', 'protein_g', 'carbs_g', 'fat_g')):
+            # Free-text entry (no food FK, so nothing above recomputes macros):
+            # the quantity changed but the client didn't also resend macros, so
+            # scale the stored macros proportionally instead of silently leaving
+            # them stale against the new quantity.
+            old_servings = getattr(self.instance, 'servings', None) or 1.0
+            ratio = servings / old_servings
+            attrs['calories'] = round(self.instance.calories * ratio)
+            attrs['protein_g'] = round(self.instance.protein_g * ratio, 1)
+            attrs['carbs_g'] = round(self.instance.carbs_g * ratio, 1)
+            attrs['fat_g'] = round(self.instance.fat_g * ratio, 1)
         return attrs
 
 
@@ -71,7 +83,15 @@ class NutritionDaySerializer(serializers.ModelSerializer):
         read_only_fields = ['user']
 
 class MacroTargetSerializer(serializers.ModelSerializer):
+    # Matches the shared TS `MacroTarget` type, which declares this non-optional —
+    # previously only present when a view hand-built the payload via targets_payload()
+    # instead of serializing the model directly.
+    exercise_calories = serializers.SerializerMethodField()
+
     class Meta:
         model = MacroTarget
-        fields = ['id', 'user', *MacroTarget.FIELDS]
+        fields = ['id', 'user', *MacroTarget.FIELDS, 'exercise_calories']
         read_only_fields = ['user']
+
+    def get_exercise_calories(self, obj):
+        return exercise_calories_today(obj.user)

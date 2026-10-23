@@ -3,16 +3,60 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from core.models import UUIDTimeStampedModel
 
+class Role(models.Model):
+    """
+    Platform-wide role, distinct from the gym-scoped GymMembership.role
+    (Owner/Trainer/Member). Currently only used to grant super-admin access
+    to the platform admin dashboard.
+    """
+    SUPER_ADMIN = 'SUPER_ADMIN'
+    USER = 'USER'
+    GYM_OWNER = 'GYM_OWNER'
+    TRAINER = 'TRAINER'
+    NAME_CHOICES = [
+        (SUPER_ADMIN, 'Super Admin'),
+        (USER, 'User'),
+        (GYM_OWNER, 'Gym Owner'),
+        (TRAINER, 'Trainer'),
+    ]
+
+    name = models.CharField(max_length=30, choices=NAME_CHOICES, unique=True)
+
+    def __str__(self):
+        return self.name
+
 class User(AbstractUser):
     """
     Pure global identity model.
     Gym-specific roles (Owner, Trainer, Member) belong strictly to GymMembership.
     """
     email = models.EmailField(unique=True)
+    phone = models.CharField(max_length=30, blank=True, default='')
     avatar_url = models.URLField(max_length=500, blank=True, null=True)
+    role = models.ForeignKey(Role, on_delete=models.PROTECT, related_name='users', null=True, blank=True)
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['username', 'first_name', 'last_name']
+
+    @property
+    def phone_number(self):
+        return self.phone
+
+    @phone_number.setter
+    def phone_number(self, value):
+        self.phone = value
+
+    @property
+    def is_super_admin(self):
+        return (bool(self.role_id) and self.role.name == Role.SUPER_ADMIN) or bool(self.is_superuser)
+
+    @property
+    def is_gym_owner(self):
+        return bool(self.role_id) and self.role.name == Role.GYM_OWNER
+
+    @property
+    def is_trainer(self):
+        return bool(self.role_id) and self.role.name == Role.TRAINER
 
     def __str__(self):
         full_name = self.get_full_name()

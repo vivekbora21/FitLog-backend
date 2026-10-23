@@ -1,16 +1,19 @@
 from datetime import date, timedelta
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 from django.utils import timezone
 from django.db import transaction
 from workouts.models import JourneyProgram, ProgramDay, Routine
+from nutrition.targets import get_or_create_macro_target
+from users.models import UserProfile
 from exercises.models import Exercise
 from .models import Blueprint, TrainingSplit
 from .serializers import (
     BlueprintSerializer, TrainingSplitSerializer,
     PlanPreviewRequestSerializer, PlanCreateRequestSerializer, PlanOptionsRequestSerializer,
-    GoalWeightRecommendationRequestSerializer,
+    GoalWeightRecommendationRequestSerializer, UpdateWeekdaysRequestSerializer,
 )
 from .services import plan_generator
 from .services.exercise_lookup import muscle_group_by_exercise_name
@@ -252,8 +255,9 @@ class PlanViewSet(viewsets.ViewSet):
         if split_error:
             return Response(split_error, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
 
+        training_split = self._resolve_training_split(data)
         try:
-            roadmap = self._generate_roadmap(blueprint, data, self._resolve_training_split(data))
+            roadmap = self._generate_roadmap(blueprint, data, training_split)
         except ValueError as exc:
             return Response({'can_start': False, 'code': 'INVALID_EXERCISE_REFERENCE', 'detail': str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
         engine_meta = roadmap['engine']
@@ -300,6 +304,11 @@ class PlanViewSet(viewsets.ViewSet):
             effective_end_date=roadmap['summary']['start_date'] + timedelta(days=duration_days - 1),
             current_day=1,
             active=True,
+            # Lets a later schedule edit (see `weekdays` action below)
+            # re-resolve the same split's workout content for a day that
+            # switches from rest to training.
+            blueprint_slug=blueprint.slug,
+            training_split_slug=training_split.slug if training_split else None,
             start_weight_kg=data['current_weight_kg'],
             target_weight_kg=goal_weight_kg,
             target_weekly_rate_kg=roadmap['summary']['weekly_rate_kg'],
@@ -354,6 +363,28 @@ class PlanViewSet(viewsets.ViewSet):
             ))
         ProgramDay.objects.bulk_create(program_days)
 
+        # Keep the live nutrition target and its TargetHistory aligned with the
+        # plan engine output, including explicit calorie/macro overrides.
+        target = get_or_create_macro_target(user)
+        for field, engine_field in (
+            ('daily_calories', 'target_calories'),
+            ('protein_g', 'target_protein_g'),
+            ('fat_g', 'target_fat_g'),
+            ('carbs_g', 'target_carbs_g'),
+        ):
+            setattr(target, field, getattr(new_program, engine_field))
+        target.save()
+
+        # The plan-create request is the freshest first-hand statement of the
+        # member's body stats (weight/height/sex/activity): keep UserProfile in
+        # sync so it doesn't silently drift stale relative to the active plan.
+        profile, _ = UserProfile.objects.get_or_create(user=user)
+        profile.weight_kg = data['current_weight_kg']
+        profile.height_cm = data['height_cm']
+        profile.sex = data['sex']
+        profile.activity_level = data['activity_level']
+        profile.save(update_fields=['weight_kg', 'height_cm', 'sex', 'activity_level', 'updated_at'])
+
         return Response({
             'message': f"Journey successfully started: {new_program.name}",
             'program': {
@@ -370,3 +401,73 @@ class PlanViewSet(viewsets.ViewSet):
             },
             'roadmap': roadmap,
         }, status=status.HTTP_201_CREATED)
+
+    @transaction.atomic
+    @action(detail=True, methods=['post'], url_path='weekdays')
+    def weekdays(self, request, pk=None):
+        """Change which weekdays are training days on an already-active plan.
+        Only days the member hasn't reached yet (status == 'UPCOMING') are
+        touched -- completed and missed history is never rewritten. Everything
+        not selected becomes a rest day (spec: "pick your rest days"; the
+        complement of the selection, not a separately-validated count)."""
+        program = get_object_or_404(JourneyProgram, pk=pk, user=request.user, active=True)
+
+        serializer = UpdateWeekdaysRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        new_weekdays = set(serializer.validated_data['weekdays'])
+
+        days = list(program.days.all())
+        upcoming = [d for d in days if d.status == 'UPCOMING']
+        if not upcoming:
+            return Response({'updated_days': 0, 'weekdays': sorted(new_weekdays)})
+
+        # Training/rest day macro targets don't vary day-to-day beyond that
+        # split (see plan_generator._rest_day_targets) -- reuse whichever
+        # already-generated day of each kind this program has instead of
+        # re-running the full calorie engine.
+        training_template = next((d for d in days if not d.is_optional and d.macro_targets), None)
+        rest_template = next((d for d in days if d.is_optional and d.macro_targets), None)
+        training_targets = training_template.macro_targets if training_template else None
+        rest_targets = rest_template.macro_targets if rest_template else training_targets
+
+        blueprint = (
+            Blueprint.objects.filter(slug=program.blueprint_slug, is_active=True).first()
+            if program.blueprint_slug
+            else self._resolve_blueprint({'mode': program.mode})
+        )
+        training_split = (
+            TrainingSplit.objects.filter(slug=program.training_split_slug, is_active=True).first()
+            if program.training_split_slug
+            else None
+        )
+        workout_by_weekday = {}
+        if blueprint:
+            _, workout_templates = plan_generator.resolve_workout_templates(blueprint, training_split)
+            ordered_splits = [
+                workout_templates[f'day_{i}'] for i in range(1, 8) if workout_templates.get(f'day_{i}')
+            ]
+            if ordered_splits:
+                workout_by_weekday = {
+                    wd: ordered_splits[idx % len(ordered_splits)]
+                    for idx, wd in enumerate(sorted(new_weekdays))
+                }
+
+        to_update = []
+        for pd in upcoming:
+            day_date = pd.scheduled_date or (program.start_date + timedelta(days=pd.day_number - 1))
+            weekday_ordinal = day_date.weekday() + 1  # 1=Mon..7=Sun
+            is_rest = weekday_ordinal not in new_weekdays
+
+            weekday_abbr = plan_generator.WEEKDAY_ABBR[day_date.weekday()]
+            date_label = f"{weekday_abbr} {day_date.day} {day_date.strftime('%b')}"
+            previous_session_name = pd.label.split(': ', 1)[1] if ': ' in pd.label else None
+            session_name = 'Rest Day' if is_rest else (previous_session_name if previous_session_name and previous_session_name != 'Rest Day' else 'Training')
+
+            pd.is_optional = is_rest
+            pd.workout_payload = None if is_rest else workout_by_weekday.get(weekday_ordinal)
+            pd.macro_targets = rest_targets if is_rest else training_targets
+            pd.label = f"{date_label}: {session_name}"
+            to_update.append(pd)
+
+        ProgramDay.objects.bulk_update(to_update, ['is_optional', 'workout_payload', 'macro_targets', 'label'])
+        return Response({'updated_days': len(to_update), 'weekdays': sorted(new_weekdays)})

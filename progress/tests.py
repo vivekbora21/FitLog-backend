@@ -146,6 +146,24 @@ class BodyMeasurementTests(TestCase):
         self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(BodyMeasurement.objects.filter(id=m.id).exists())
 
+    def test_summary_endpoint_does_not_crash(self):
+        BodyMeasurement.objects.create(
+            user=self.user,
+            date=date(2026, 9, 10),
+            chest_cm=102.0,
+            waist_cm=84.0,
+            biceps_left_cm=36.0,
+            biceps_right_cm=36.4,
+        )
+        res = self.client.get("/api/progress/measurements/summary/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertIn("symmetry", res.data)
+        self.assertTrue(len(res.data["symmetry"]) >= 1)
+
+    def test_summary_endpoint_handles_no_measurements(self):
+        res = self.client.get("/api/progress/measurements/summary/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
 
 class DailyLogTests(TestCase):
     def setUp(self):

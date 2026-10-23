@@ -23,11 +23,13 @@ def env_bool(name, default):
 def env_list(name, default):
     return [v.strip() for v in os.environ.get(name, default).split(',') if v.strip()]
 
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'django-insecure-fitlog-dev-secret-key-2026')
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY')
+if not SECRET_KEY:
+    raise ImproperlyConfigured('DJANGO_SECRET_KEY is not set. Add it to backend/.env.')
 
-DEBUG = env_bool('DJANGO_DEBUG', True)
+DEBUG = env_bool('DJANGO_DEBUG', False)
 
-ALLOWED_HOSTS = env_list('DJANGO_ALLOWED_HOSTS', '*')
+ALLOWED_HOSTS = env_list('DJANGO_ALLOWED_HOSTS', '')
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -141,6 +143,17 @@ REST_FRAMEWORK = {
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'EXCEPTION_HANDLER': 'core.exceptions.exception_handler',
     'PAGE_SIZE': int(os.environ.get('API_PAGE_SIZE', '20')),
+    'DEFAULT_THROTTLE_CLASSES': (
+        'rest_framework.throttling.ScopedRateThrottle',
+    ),
+    'DEFAULT_THROTTLE_RATES': {
+        # Gym-membership lifecycle endpoints that create a durable side
+        # effect (an email, a pending request) from user input — throttled
+        # to blunt invitation/token-guessing and join-request spam.
+        'gym_invite': '30/hour',
+        'gym_invite_token': '20/min',
+        'gym_join': '20/hour',
+    },
 }
 
 # Simple JWT Configuration
@@ -167,10 +180,10 @@ DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'FitLog <no-reply@fitl
 # CORS Configuration
 # In production, CORS_ALLOWED_ORIGINS must contain the exact browser origin
 # (scheme + hostname + optional port), never the API URL or a trailing slash.
-# FRONTEND_URL is a convenient single-origin deployment fallback.
-frontend_url = os.environ.get('FRONTEND_URL', '').strip().rstrip('/')
+# FRONTEND_URL is also used to build absolute links (e.g. invitation emails) back to the web app.
+FRONTEND_URL = os.environ.get('FRONTEND_URL', '').strip().rstrip('/')
 configured_cors_origins = env_list('CORS_ALLOWED_ORIGINS', '')
-CORS_ALLOWED_ORIGINS = list(dict.fromkeys([*configured_cors_origins, *([frontend_url] if frontend_url else [])]))
+CORS_ALLOWED_ORIGINS = list(dict.fromkeys([*configured_cors_origins, *([FRONTEND_URL] if FRONTEND_URL else [])]))
 CORS_ALLOW_ALL_ORIGINS = env_bool('CORS_ALLOW_ALL_ORIGINS', DEBUG)
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_HEADERS = (*default_headers, 'x-api-version')

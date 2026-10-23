@@ -205,10 +205,18 @@ class NutritionDayView(APIView):
         day, _ = NutritionDay.objects.get_or_create(user=request.user, date=target_date)
 
         water = request.data.get('water_consumed_ml')
+        idempotency_key = request.data.get('idempotency_key')
         if water is not None:
+            # A retried write with the same key (double-tap before optimistic state
+            # settles, or a genuine network retry) must not re-apply a possibly
+            # stale client-computed total on top of itself.
+            if idempotency_key and idempotency_key == day.last_water_idempotency_key:
+                return Response(NutritionDaySerializer(day).data)
             day.water_consumed_ml = water
+            if idempotency_key:
+                day.last_water_idempotency_key = idempotency_key
             day.save()
-            
+
         return Response(NutritionDaySerializer(day).data)
 
 class MealEntryViewSet(viewsets.ModelViewSet):

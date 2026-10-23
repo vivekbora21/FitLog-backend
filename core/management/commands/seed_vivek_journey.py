@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone as dt_timezone
 import os
 from pathlib import Path
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 from users.models import User, UserProfile
@@ -59,7 +59,9 @@ class Command(BaseCommand):
         if excel_path and os.path.exists(excel_path):
             self.stdout.write(f"Workbook found: {excel_path}")
 
-        demo_password = os.environ.get('FITLOG_DEMO_PASSWORD', 'fitlog123')
+        demo_password = os.environ.get('FITLOG_DEMO_PASSWORD')
+        if not demo_password:
+            raise CommandError('FITLOG_DEMO_PASSWORD must be set explicitly before seeding accounts.')
         target_emails = [
             VIVEK_EMAIL,
             "vivek.singh@talentelgia.com",

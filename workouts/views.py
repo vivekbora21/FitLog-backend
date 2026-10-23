@@ -13,7 +13,7 @@ from django.db.models import ProtectedError
 from django.db.models import Count, Q
 from .models import Routine, RoutineExercise, AssignedWorkout, WorkoutSession, WorkoutExercise, JourneyProgram, ProgramDay, CardioEntry, ProgramDayExerciseSwap
 from progress.records import recompute_personal_records
-from .serializers import RoutineSerializer, AssignedWorkoutSerializer, WorkoutSessionSerializer, ProgramDaySerializer, CardioEntrySerializer
+from .serializers import RoutineSerializer, AssignedWorkoutSerializer, WorkoutSessionSerializer, ProgramDaySerializer, CardioEntrySerializer, WorkoutPlanCreateSerializer
 from exercises.models import Exercise
 from memberships.models import TrainerClientAssignment, GymMembership
 from progress.models import WeightEntry, BodyMeasurement, PersonalRecord, DailyLog
@@ -240,9 +240,24 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         program_day_completed = False
         program = JourneyProgram.objects.filter(user=request.user, active=True).first()
         if program:
-            day_number = (requested - program.start_date).days + 1
-            pd = program.days.filter(day_number=day_number).first()
-            program_day_completed = bool(pd and pd.status == 'COMPLETED')
+            # A completed ProgramDay with a real logged session belongs on the date
+            # it was actually completed, not a naive start_date + day_number offset
+            # — that offset drifts from the truth the moment a day is skipped or
+            # logged out of order (same reasoning as the calendar endpoint's
+            # program_days_map, which this mirrors so the two never disagree about
+            # whether a given date is done).
+            session_matched = program.days.filter(
+                status='COMPLETED', completed_session__started_at__date=requested
+            ).exists()
+            if session_matched:
+                program_day_completed = True
+            elif program.start_date:
+                # A day marked COMPLETED with no backing session (e.g. manually
+                # marked done) has no session date to anchor to, so this can only
+                # fall back to the day-number offset for that one case.
+                day_number = (requested - program.start_date).days + 1
+                pd = program.days.filter(day_number=day_number, completed_session__isnull=True).first()
+                program_day_completed = bool(pd and pd.status == 'COMPLETED')
 
         return Response({
             'date': requested.isoformat(),
@@ -267,6 +282,18 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             'completed_session__exercises__exercise__primary_muscle',
             'completed_session__exercises__sets',
         ).order_by('day_number')
+
+        # Which weekdays (1=Mon..7=Sun) are currently configured as training
+        # days going forward, so the "edit rest days" picker can show what's
+        # already selected. Each day's weekday is fixed at creation (see
+        # plan_generator.generate_roadmap), so one full cycle of the still-open
+        # days is enough to read off the pattern.
+        upcoming_days = [d for d in days if d.status == 'UPCOMING']
+        weekdays = sorted({
+            (d.scheduled_date or (program.start_date + timedelta(days=d.day_number - 1))).isoweekday()
+            for d in upcoming_days[:7] if not d.is_optional
+        })
+
         return Response({
             'program': {
                 'id': str(program.id),
@@ -283,6 +310,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 'target_weekly_rate_kg': program.target_weekly_rate_kg,
                 'target_cardio_minutes_early': program.target_cardio_minutes_early,
                 'target_cardio_minutes_later': program.target_cardio_minutes_later,
+                'weekdays': weekdays,
             },
             'plan_state': plan_state,
             'days': ProgramDaySerializer(days, many=True, context={'request': request}).data,
@@ -312,6 +340,10 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 label=f'Make-up: {missed_day.label or missed_day.routine.name}',
                 is_optional=False,
                 status='UPCOMING',
+                workout_payload=missed_day.workout_payload,
+                meal_payload=missed_day.meal_payload,
+                macro_targets=missed_day.macro_targets,
+                expected_weight_kg=missed_day.expected_weight_kg,
             )
             last_date += timedelta(days=1)
             next_day_number += 1
@@ -351,7 +383,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         pd.status = new_status
         pd.save(update_fields=['status', 'updated_at'])
         if new_status in ('COMPLETED', 'MISSED', 'REST') and int(day_number) == program.current_day:
-            next_day = program.days.filter(day_number__gt=program.current_day).exclude(status='COMPLETED').order_by('day_number').first()
+            next_day = program.days.filter(day_number__gt=program.current_day, status='UPCOMING').order_by('day_number').first()
             if next_day:
                 program.current_day = next_day.day_number
                 program.save(update_fields=['current_day', 'updated_at'])
@@ -408,6 +440,85 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         ).first()
         return Response(ProgramDaySerializer(day, context={'request': request}).data)
 
+    @action(detail=False, methods=['post'], url_path='edit-program-day')
+    @transaction.atomic
+    def edit_program_day(self, request):
+        """
+        Manually rewrite a specific program day's exercise list (sets, reps, rest,
+        RPE, suggested load, notes, plus adding/removing/reordering exercises).
+        Writes the override onto this ProgramDay's workout_payload rather than the
+        shared Routine template, so other days reusing that same Routine (a weekly
+        rotation slot, for example) are left untouched -- same scoping rule as
+        swap-exercise above.
+        """
+        user = request.user
+        day_number = request.data.get('day_number')
+        exercises_data = request.data.get('exercises')
+        if not day_number or not isinstance(exercises_data, list) or not exercises_data:
+            return Response(
+                {'error': 'day_number and a non-empty exercises list are required.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        program = JourneyProgram.objects.filter(user=user, active=True).first()
+        if not program:
+            return Response({'error': 'No active program.'}, status=status.HTTP_404_NOT_FOUND)
+
+        program_day = program.days.filter(day_number=int(day_number)).first()
+        if not program_day:
+            return Response({'error': 'Program day not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        exercise_ids = [item.get('exercise_id') for item in exercises_data if item.get('exercise_id')]
+        exercise_map = {
+            str(ex.id): ex
+            for ex in Exercise.objects.filter(id__in=exercise_ids).select_related('primary_muscle')
+        }
+
+        payload_exercises = []
+        for idx, item in enumerate(exercises_data):
+            ex_obj = exercise_map.get(str(item.get('exercise_id')))
+            if not ex_obj:
+                return Response(
+                    {'error': f"Exercise not found: {item.get('exercise_id')}"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            try:
+                target_sets = max(1, int(item.get('target_sets') or 3))
+                rest_seconds = max(0, int(item.get('rest_seconds') or 90))
+            except (TypeError, ValueError):
+                return Response({'error': 'target_sets and rest_seconds must be numbers.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            target_rpe = item.get('target_rpe')
+            suggested_weight_kg = item.get('suggested_weight_kg')
+            try:
+                target_rpe = float(target_rpe) if target_rpe not in (None, '') else None
+                suggested_weight_kg = float(suggested_weight_kg) if suggested_weight_kg not in (None, '') else None
+            except (TypeError, ValueError):
+                return Response({'error': 'target_rpe and suggested_weight_kg must be numbers.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            payload_exercises.append({
+                'exercise': str(ex_obj.id),
+                'exercise_id': str(ex_obj.id),
+                'exercise_name': ex_obj.name,
+                'primary_muscle': ex_obj.primary_muscle.name if ex_obj.primary_muscle_id else '',
+                'order': idx,
+                'target_sets': target_sets,
+                'target_reps': str(item.get('target_reps') or '8-12')[:20],
+                'rest_seconds': rest_seconds,
+                'target_rpe': target_rpe,
+                'suggested_weight_kg': suggested_weight_kg,
+                'focus': str(item.get('focus') or '')[:80],
+                'notes': str(item.get('notes') or ''),
+            })
+
+        program_day.workout_payload = {'exercises': payload_exercises, 'source': 'manual_edit'}
+        program_day.save(update_fields=['workout_payload', 'updated_at'])
+
+        day = program.days.filter(day_number=int(day_number)).select_related('routine').prefetch_related(
+            'routine__exercises__exercise', 'routine__exercises__exercise__primary_muscle'
+        ).first()
+        return Response(ProgramDaySerializer(day, context={'request': request}).data)
+
     @action(detail=False, methods=['get'], url_path='journey-history')
     def journey_history(self, request):
         programs = JourneyProgram.objects.filter(user=request.user).annotate(
@@ -441,6 +552,8 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         if not program:
             return Response({'error': 'Journey not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        plan_state = reconcile_plan(program)
+
         days = program.days.select_related('routine', 'completed_session').prefetch_related(
             'routine__exercises__exercise',
             'routine__exercises__exercise__primary_muscle',
@@ -462,7 +575,8 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 missed_days += 1
 
         start_date = program.start_date
-        end_date = start_date + timedelta(days=program.duration_days - 1)
+        original_end = program.original_end_date or start_date + timedelta(days=program.duration_days - 1)
+        end_date = program.effective_end_date or original_end
         today = timezone.localdate()
         range_end = min(end_date, today)
 
@@ -532,9 +646,10 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 completed_sets = sum(1 for st in we.sets.all() if st.completed)
                 if completed_sets and we.exercise.primary_muscle:
                     muscle_counter[we.exercise.primary_muscle.name] += completed_sets
+        # No artificial cutoff here — the frontend paginates the full list.
         muscle_breakdown = [
             {'muscle': muscle, 'sets': count}
-            for muscle, count in muscle_counter.most_common(8)
+            for muscle, count in muscle_counter.most_common()
         ]
 
         volume_trend = [
@@ -597,7 +712,10 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
 
         prescribed_count = completed_days + missed_days
         consistency_pct = round((completed_days / max(1, prescribed_count)) * 100) if prescribed_count > 0 else 0
-        completion_rate_pct = round((completed_days / max(1, program.duration_days)) * 100)
+        # Rest days are never prescribed workouts, so the denominator here is the
+        # plan's scheduled (non-rest) day count, not every calendar day in range.
+        scheduled_workout_count = plan_state['scheduled_workout_count']
+        completion_rate_pct = round((completed_days / max(1, scheduled_workout_count)) * 100)
 
         # Today's nutrition status calculation
         today_nd = NutritionDay.objects.filter(user=request.user, date=today).first()
@@ -708,6 +826,15 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 'end_date': str(end_date),
                 'duration_days': program.duration_days,
                 'current_day': program.current_day,
+                # Calendar-based day count/remaining, consistent with start_date/end_date
+                # above. current_day is a status-driven pointer (see plan_state.py) and
+                # can drift from the calendar, so the UI's "Day X/Y" and "N days left"
+                # should be built from these fields, not current_day/duration_days.
+                'elapsed_calendar_days': plan_state['elapsed_calendar_days'],
+                'remaining_calendar_days': plan_state['remaining_calendar_days'],
+                # True count of prescribed (non-rest) workout days in the plan, for use
+                # as the denominator of "X / Y sessions" instead of duration_days.
+                'scheduled_workout_count': scheduled_workout_count,
                 'active': program.active,
                 'archived_at': program.archived_at.isoformat() if program.archived_at else None,
                 'start_weight_kg': program.start_weight_kg,
@@ -983,12 +1110,34 @@ class RoutineViewSet(viewsets.ModelViewSet):
             models.Q(user=user) | models.Q(gym_id__in=user_gym_ids)
         ).filter(is_archived=False).prefetch_related('exercises__exercise').distinct()
 
+    def perform_create(self, serializer):
+        gym = serializer.validated_data.get('gym')
+        if gym:
+            if not GymMembership.objects.filter(
+                user=self.request.user, gym=gym, role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+            ).exists():
+                raise PermissionDenied('Only an active gym owner or trainer can create a shared routine.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        if instance.gym_id:
+            allowed = GymMembership.objects.filter(
+                user=self.request.user, gym_id=instance.gym_id,
+                role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+            ).exists()
+            if not allowed:
+                raise PermissionDenied('Only an active gym owner or trainer can edit a shared routine.')
+            serializer.validated_data.pop('gym', None)
+            serializer.validated_data.pop('user', None)
+        elif instance.user_id != self.request.user.id:
+            raise PermissionDenied('You can only edit your own routine.')
+        serializer.save()
+
     def perform_destroy(self, instance):
         user = self.request.user
         if instance.gym_id:
-            # A gym template: only that gym's owner/trainer may remove it — any
-            # active member can currently see and delete it, destroying other
-            # members' assigned-workout history in the cascade.
+            # A gym template: only that gym's owner/trainer may remove it.
             is_gym_manager = GymMembership.objects.filter(
                 user=user, gym_id=instance.gym_id, status='ACTIVE', role__in=('OWNER', 'TRAINER')
             ).exists()
@@ -1023,9 +1172,44 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
             models.Q(client=user) | models.Q(trainer=user)
         ).select_related('routine', 'client', 'trainer', 'gym').order_by('-scheduled_date')
 
+    def _can_manage(self, assignment):
+        return GymMembership.objects.filter(
+            user=self.request.user, gym_id=assignment.gym_id,
+            role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+        ).exists() and (
+            assignment.trainer_id == self.request.user.id or
+            GymMembership.objects.filter(
+                user=self.request.user, gym_id=assignment.gym_id,
+                role='OWNER', status='ACTIVE'
+            ).exists()
+        )
+
+    def perform_create(self, serializer):
+        gym = serializer.validated_data.get('gym')
+        if not gym or not GymMembership.objects.filter(
+            user=self.request.user, gym=gym,
+            role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+        ).exists():
+            raise PermissionDenied('Only an active gym trainer or owner can assign workouts.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        if not self._can_manage(serializer.instance):
+            raise PermissionDenied('Only the assigning trainer or gym owner can edit this assignment.')
+        for field in ('gym', 'trainer', 'client', 'routine'):
+            serializer.validated_data.pop(field, None)
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if not self._can_manage(instance):
+            raise PermissionDenied('Only the assigning trainer or gym owner can delete this assignment.')
+        instance.delete()
+
     @action(detail=True, methods=['post'], url_path='feedback')
     def give_feedback(self, request, pk=None):
         assigned = self.get_object()
+        if not self._can_manage(assigned):
+            raise PermissionDenied('Only the assigning trainer or gym owner can provide feedback.')
         feedback = request.data.get('feedback', '')
         if not feedback:
             return Response({'error': 'Feedback text is required.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1055,6 +1239,20 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
         )
 
         return Response(AssignedWorkoutSerializer(assigned).data)
+
+class CreateWorkoutPlanView(APIView):
+    """Gym Owner 'Create Workout Plan': builds a gym-template Routine and assigns
+    it to a member in a single call. See WorkoutPlanCreateSerializer."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = WorkoutPlanCreateSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        assigned = serializer.save()
+        return Response(
+            AssignedWorkoutSerializer(assigned, context={'request': request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 class CardioEntryViewSet(viewsets.ModelViewSet):
     serializer_class = CardioEntrySerializer

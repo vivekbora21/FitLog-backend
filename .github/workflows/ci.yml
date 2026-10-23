@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fitlog_user
+          POSTGRES_PASSWORD: fitlog_password
+          POSTGRES_DB: fitlog_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fitlog_user -d fitlog_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DJANGO_SECRET_KEY: ci-test-secret-key-not-for-production
+      DJANGO_DEBUG: "True"
+      DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1"
+      DATABASE_URL: postgres://fitlog_user:fitlog_password@localhost:5432/fitlog_db
+      CORS_ALLOW_ALL_ORIGINS: "True"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - run: python manage.py test --noinput

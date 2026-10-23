@@ -83,6 +83,10 @@ class NutritionDay(UUIDTimeStampedModel):
     date = models.DateField()
     water_consumed_ml = models.PositiveIntegerField(default=0)
     notes = models.TextField(blank=True, default='')
+    # Replay guard for water_consumed_ml writes, mirroring WorkoutSession/MealEntry's
+    # idempotency_key: a retried PATCH with the same key is a no-op instead of
+    # re-applying a (possibly now-stale) client-computed absolute total.
+    last_water_idempotency_key = models.CharField(max_length=100, blank=True, default='')
 
     class Meta:
         ordering = ['-date']

@@ -21,6 +21,20 @@ def make_user(email='lifter@example.com', **profile):
 WORKBOOK_PROFILE = dict(sex='MALE', height_cm=174.5, weight_kg=77.76, date_of_birth=date(1995, 1, 1), activity_level='MODERATE')
 
 
+class MacroTargetSerializerContractTests(TestCase):
+    """The shared TS `MacroTarget` type declares `exercise_calories` non-optional;
+    every endpoint returning this shape must actually include it."""
+
+    def test_recommended_target_post_includes_exercise_calories(self):
+        user = make_user(**WORKBOOK_PROFILE)
+        client = APIClient()
+        client.force_authenticate(user=user)
+        response = client.post('/api/nutrition/macro-targets/recommended/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIn('exercise_calories', response.data)
+        self.assertEqual(response.data['exercise_calories'], 0)
+
+
 class RecommendedTargetTests(TestCase):
     def test_bmr_matches_workbook(self):
         self.assertAlmostEqual(mifflin_st_jeor_bmr(77.76, 174.5, 31, 'MALE'), 1718, delta=2)
@@ -187,6 +201,27 @@ class FoodLoggingTests(TestCase):
         bad = self.client.post('/api/nutrition/meals/', {'meal_type': 'LUNCH', 'name': 'Thali'}, format='json')
         self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_editing_quantity_on_free_text_entry_scales_macros(self):
+        created = self.client.post('/api/nutrition/meals/', {
+            'meal_type': 'LUNCH', 'name': 'Thali', 'calories': 700, 'protein_g': 25, 'servings': 1.0,
+        }, format='json').json()
+        # Only the quantity changes — calories/macros aren't resent, so they must
+        # not silently stay pinned to the old serving size.
+        updated = self.client.patch(f"/api/nutrition/meals/{created['id']}/", {'quantity': 2.0}, format='json')
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.content)
+        self.assertEqual(updated.json()['calories'], 1400)
+        self.assertEqual(updated.json()['protein_g'], 50.0)
+
+    def test_editing_quantity_and_calories_together_uses_client_calories(self):
+        created = self.client.post('/api/nutrition/meals/', {
+            'meal_type': 'LUNCH', 'name': 'Thali', 'calories': 700, 'protein_g': 25, 'servings': 1.0,
+        }, format='json').json()
+        updated = self.client.patch(f"/api/nutrition/meals/{created['id']}/", {
+            'quantity': 2.0, 'calories': 1000,
+        }, format='json')
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.content)
+        self.assertEqual(updated.json()['calories'], 1000)
+
     def test_custom_foods_are_private_and_catalog_is_read_only(self):
         mine = self.client.post('/api/nutrition/foods/', {'name': 'My Protein Shake', 'serving_label': '1 scoop + 300ml milk', 'calories': 280, 'protein_g': 32}, format='json')
         self.assertEqual(mine.status_code, status.HTTP_201_CREATED)
@@ -268,6 +303,47 @@ class MealEntryIdempotencyTests(TestCase):
         self.assertEqual(res1.status_code, 201)
         self.assertEqual(res2.status_code, 201)
         self.assertNotEqual(res1.data['id'], res2.data['id'])
+
+
+class WaterLogIdempotencyTests(TestCase):
+    """A retried water PATCH (double-tap before optimistic state settles, or a
+    genuine network retry) with the same key must not re-apply a possibly-stale
+    client-computed absolute total on top of itself."""
+
+    def setUp(self):
+        self.user = make_user()
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def test_retry_with_same_key_is_a_no_op(self):
+        res1 = self.client.patch('/api/nutrition/2026-03-01/', {
+            'water_consumed_ml': 250, 'idempotency_key': 'water-key-1',
+        }, format='json')
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.data['water_consumed_ml'], 250)
+
+        # Simulate a retry that resends the same (now stale) absolute total.
+        res2 = self.client.patch('/api/nutrition/2026-03-01/', {
+            'water_consumed_ml': 250, 'idempotency_key': 'water-key-1',
+        }, format='json')
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data['water_consumed_ml'], 250)
+
+    def test_different_key_applies_normally(self):
+        self.client.patch('/api/nutrition/2026-03-02/', {
+            'water_consumed_ml': 250, 'idempotency_key': 'water-key-a',
+        }, format='json')
+        res = self.client.patch('/api/nutrition/2026-03-02/', {
+            'water_consumed_ml': 500, 'idempotency_key': 'water-key-b',
+        }, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['water_consumed_ml'], 500)
+
+    def test_no_key_behaves_as_before(self):
+        self.client.patch('/api/nutrition/2026-03-03/', {'water_consumed_ml': 250}, format='json')
+        res = self.client.patch('/api/nutrition/2026-03-03/', {'water_consumed_ml': 500}, format='json')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['water_consumed_ml'], 500)
 
 
 class RecentFoodsAndRepeatYesterdayTests(TestCase):
@@ -454,6 +530,26 @@ class TargetHistoryTests(TestCase):
         target = MacroTarget.objects.create(user=self.user)
         target.save()
         self.assertEqual(TargetHistory.objects.filter(user=self.user).count(), 1)
+
+    def test_nutrition_day_endpoint_uses_historical_target_for_a_past_date(self):
+        """The HTTP endpoint, not just TargetTimeline directly, must return the target
+        that was in effect on the requested date rather than today's live target."""
+        from .models import TargetHistory
+        target = MacroTarget.objects.create(user=self.user, protein_g=140)
+        today = date.today()
+        TargetHistory.objects.filter(user=self.user).update(effective_from=today - timedelta(days=30))
+        target.protein_g = 180
+        target.save()
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        past_date = (today - timedelta(days=10)).isoformat()
+        response = client.get(f'/api/nutrition/{past_date}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['targets']['protein_g'], 140)
+
+        today_response = client.get(f'/api/nutrition/{today.isoformat()}/')
+        self.assertEqual(today_response.data['targets']['protein_g'], 180)
 
 
 class WeeklySummaryTargetFallbackTests(TestCase):

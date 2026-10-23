@@ -91,6 +91,13 @@ class JourneyProgram(UUIDTimeStampedModel):
     extension_days = models.PositiveSmallIntegerField(default=0)
     target_cardio_minutes_early = models.PositiveSmallIntegerField(default=120)
     target_cardio_minutes_later = models.PositiveSmallIntegerField(default=150)
+    # Which Blueprint/TrainingSplit this plan was generated from, so a later
+    # schedule edit (see PlanViewSet.weekdays) can re-resolve the same
+    # workout content for a day that switches from rest to training. Null for
+    # plans created before this field existed, or when no TrainingSplit was
+    # used.
+    blueprint_slug = models.CharField(max_length=60, null=True, blank=True)
+    training_split_slug = models.CharField(max_length=60, null=True, blank=True)
 
     # Mode-specific targets & anchors
     start_weight_kg = models.FloatField(null=True, blank=True)

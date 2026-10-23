@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
 from django.db import transaction, IntegrityError
 from datetime import timedelta
 from django.utils import timezone
@@ -7,10 +8,12 @@ from .calories import profile_calorie_inputs
 from .models import Routine, RoutineExercise, AssignedWorkout, WorkoutSession, WorkoutExercise, WorkoutSet, ProgramDay, CardioEntry, JourneyProgram, ProgramDayExerciseSwap
 from exercises.models import Exercise
 from exercises.serializers import ExerciseSerializer
+from gyms.models import Gym
 from progress.models import PersonalRecord
 from progress.records import recompute_personal_records, MAX_PR_REPS, MIN_PR_WEIGHT_RATIO
 from core.models import AuditLog
 from notifications.models import Notification
+from memberships.models import GymMembership
 
 class WorkoutSetSerializer(serializers.ModelSerializer):
     class Meta:
@@ -57,6 +60,25 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
 
     def get_new_prs(self, obj):
         return getattr(obj, '_new_prs', [])
+
+    def validate(self, attrs):
+        user = self.context['request'].user
+
+        routine = attrs.get('routine')
+        if routine is not None and routine.user_id != user.id:
+            is_gym_member = routine.gym_id and GymMembership.objects.filter(
+                user=user, gym_id=routine.gym_id, status='ACTIVE'
+            ).exists()
+            if not is_gym_member:
+                raise serializers.ValidationError({'routine': 'You cannot log a workout against this routine.'})
+
+        assigned_workout = attrs.get('assigned_workout')
+        if assigned_workout is not None and assigned_workout.client_id != user.id:
+            raise serializers.ValidationError(
+                {'assigned_workout': 'You cannot log a workout against another user\'s assignment.'}
+            )
+
+        return attrs
 
     @staticmethod
     def _create_exercises(session, exercises_data, user, track_prs):
@@ -271,21 +293,18 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
                     routine_id=session.routine_id, completed_session__isnull=True
                 ).first()
                 if not program_day:
+                    # Never guess forward: a routine reused on a later day (e.g. a
+                    # repeating weekly split) must not get silently completed by a
+                    # session logged for an earlier day with the same routine.
                     program_day = program.days.filter(
+                        day_number__lte=program.current_day,
                         routine_id=session.routine_id, completed_session__isnull=True
-                    ).exclude(status='COMPLETED').order_by('day_number').first()
+                    ).exclude(status='COMPLETED').order_by('-day_number').first()
             else:
-                # Guided or ad-hoc workout: match current unfinished day if label or date corresponds
-                session_date = session.started_at.date()
-                curr_day = program.days.filter(day_number=program.current_day, completed_session__isnull=True).first()
-                if curr_day:
-                    if curr_day.scheduled_date == session_date or (session.title and curr_day.label and session.title.lower() in curr_day.label.lower()):
-                        program_day = curr_day
-
-                if not program_day:
-                    program_day = program.days.filter(
-                        scheduled_date=session_date, completed_session__isnull=True
-                    ).exclude(status='COMPLETED').order_by('day_number').first()
+                # Guided/ad-hoc sessions have no safe relationship key. Do not
+                # guess by title/date: only an explicit program_day_id or
+                # day_number can complete a prescribed day.
+                program_day = None
 
             if program_day:
                 program_day.status = 'COMPLETED'
@@ -397,7 +416,7 @@ class RoutineSerializer(serializers.ModelSerializer):
             'id', 'name', 'description', 'gym', 'user', 'created_by', 'created_by_name',
             'last_modified_by', 'is_gym_template', 'exercises', 'created_at', 'updated_at'
         ]
-        read_only_fields = ['created_by', 'last_modified_by', 'created_at', 'updated_at']
+        read_only_fields = ['user', 'created_by', 'last_modified_by', 'created_at', 'updated_at']
 
     def get_created_by_name(self, obj):
         if obj.created_by:
@@ -408,6 +427,12 @@ class RoutineSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         exercises_data = validated_data.pop('exercises', [])
         user = self.context['request'].user
+        # Personal routines belong to the caller; a client must not be able to
+        # choose another owner, while shared gym templates remain gym-scoped.
+        if not validated_data.get('gym'):
+            validated_data['user'] = user
+        else:
+            validated_data.pop('user', None)
         routine = Routine.objects.create(created_by=user, last_modified_by=user, **validated_data)
 
         for idx, ex_data in enumerate(exercises_data):
@@ -496,10 +521,13 @@ class ProgramDaySerializer(serializers.ModelSerializer):
 
         # DATA-001: Bridge guided plans (which store exercises in workout_payload) to expose
         # a unified routine_details.exercises contract to all web and mobile clients.
+        # A manually-edited day (see edit-program-day) also writes its override into
+        # workout_payload, so this takes priority over the shared Routine template even
+        # when that routine has its own relational exercises -- other days reusing the
+        # same Routine are unaffected since the override lives on this ProgramDay only.
         routine_details = ret.get('routine_details')
-        has_relational_exercises = bool(routine_details and routine_details.get('exercises'))
 
-        if not has_relational_exercises and instance.workout_payload:
+        if instance.workout_payload:
             payload = instance.workout_payload
             raw_exercises = []
             if isinstance(payload, list):
@@ -595,6 +623,19 @@ class AssignedWorkoutSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['trainer', 'created_at']
 
+    def validate(self, attrs):
+        gym = attrs.get('gym', getattr(self.instance, 'gym', None))
+        client = attrs.get('client', getattr(self.instance, 'client', None))
+        routine = attrs.get('routine', getattr(self.instance, 'routine', None))
+        if not gym or not client or not routine:
+            raise serializers.ValidationError('Gym, client, and routine are required.')
+        membership = GymMembership.objects.filter(gym=gym, user=client, status='ACTIVE').first()
+        if not membership or membership.role != 'MEMBER':
+            raise serializers.ValidationError('The client must be an active member of this gym.')
+        if routine.gym_id != gym.id:
+            raise serializers.ValidationError('The routine must belong to the selected gym.')
+        return attrs
+
     def get_trainer_name(self, obj):
         return obj.trainer.get_full_name() or obj.trainer.username
 
@@ -623,6 +664,104 @@ class AssignedWorkoutSerializer(serializers.ModelSerializer):
             resource_type='AssignedWorkout',
             resource_id=str(assigned.id),
             details={'routine': assigned.routine.name, 'client': assigned.client.email}
+        )
+
+        return assigned
+
+class WorkoutPlanExerciseInputSerializer(serializers.Serializer):
+    exercise = serializers.PrimaryKeyRelatedField(queryset=Exercise.objects.all())
+    target_sets = serializers.IntegerField(required=False, default=3, min_value=1)
+    target_reps = serializers.CharField(required=False, default='8-12', max_length=20)
+    rest_seconds = serializers.IntegerField(required=False, default=90, min_value=0)
+    target_rpe = serializers.FloatField(required=False, allow_null=True, default=None)
+    suggested_weight_kg = serializers.FloatField(required=False, allow_null=True, default=None)
+    focus = serializers.CharField(required=False, allow_blank=True, default='', max_length=80)
+    notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+class WorkoutPlanCreateSerializer(serializers.Serializer):
+    """Gym Owner 'Create Workout Plan': builds a gym-template Routine and
+    immediately assigns it to a member in one atomic action, combining what
+    Trainer Hub otherwise does as two separate steps (RoutineViewSet.create
+    then AssignedWorkoutViewSet.create)."""
+    gym = serializers.PrimaryKeyRelatedField(queryset=Gym.objects.all())
+    trainer = serializers.PrimaryKeyRelatedField(queryset=get_user_model().objects.all(), required=False, allow_null=True)
+    client = serializers.PrimaryKeyRelatedField(queryset=get_user_model().objects.all())
+    name = serializers.CharField(max_length=150)
+    description = serializers.CharField(required=False, allow_blank=True, default='')
+    scheduled_date = serializers.DateField()
+    exercises = WorkoutPlanExerciseInputSerializer(many=True)
+
+    def validate_exercises(self, value):
+        if not value:
+            raise serializers.ValidationError('At least one exercise is required.')
+        return value
+
+    def validate(self, attrs):
+        request = self.context['request']
+        gym = attrs['gym']
+
+        if not GymMembership.objects.filter(
+            user=request.user, gym=gym, role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+        ).exists():
+            raise serializers.ValidationError('Only an active gym owner or trainer can create a workout plan.')
+
+        trainer = attrs.get('trainer')
+        if trainer:
+            if not GymMembership.objects.filter(
+                user=trainer, gym=gym, role__in=('OWNER', 'TRAINER'), status='ACTIVE'
+            ).exists():
+                raise serializers.ValidationError({'trainer': 'The trainer must be an active owner or trainer at this gym.'})
+        else:
+            attrs['trainer'] = request.user
+
+        client = attrs['client']
+        client_membership = GymMembership.objects.filter(user=client, gym=gym, status='ACTIVE').first()
+        if not client_membership or client_membership.role != 'MEMBER':
+            raise serializers.ValidationError({'client': 'The client must be an active member of this gym.'})
+
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        request = self.context['request']
+        exercises_data = validated_data.pop('exercises')
+
+        routine = Routine.objects.create(
+            gym=validated_data['gym'],
+            name=validated_data['name'],
+            description=validated_data.get('description', ''),
+            created_by=request.user,
+            last_modified_by=request.user,
+        )
+        RoutineExercise.objects.bulk_create([
+            RoutineExercise(routine=routine, order=idx, **ex_data)
+            for idx, ex_data in enumerate(exercises_data)
+        ])
+
+        assigned = AssignedWorkout.objects.create(
+            gym=validated_data['gym'],
+            trainer=validated_data['trainer'],
+            client=validated_data['client'],
+            routine=routine,
+            scheduled_date=validated_data['scheduled_date'],
+        )
+
+        Notification.objects.create(
+            recipient=assigned.client,
+            actor=request.user,
+            gym=assigned.gym,
+            verb='WORKOUT_ASSIGNED',
+            message=f"Coach {request.user.get_full_name() or request.user.email} assigned routine: {assigned.routine.name}",
+            target_type='AssignedWorkout',
+            target_id=str(assigned.id)
+        )
+        AuditLog.objects.create(
+            actor=request.user,
+            gym=assigned.gym,
+            action='WORKOUT_ASSIGNED',
+            resource_type='AssignedWorkout',
+            resource_id=str(assigned.id),
+            details={'routine': assigned.routine.name, 'client': assigned.client.email, 'created_via': 'gym_owner_create_plan'}
         )
 
         return assigned

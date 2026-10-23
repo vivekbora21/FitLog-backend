@@ -148,6 +148,23 @@ class PlanCreateRequestSerializer(PlanPreviewRequestSerializer):
     name = serializers.CharField(required=False)
 
 
+class UpdateWeekdaysRequestSerializer(serializers.Serializer):
+    """Input for `PlanViewSet.weekdays`: which weekdays (1=Mon..7=Sun) are
+    training days going forward on an already-active plan. Everything else
+    becomes a rest day. Only applied to days the member hasn't reached yet
+    (ProgramDay.status == 'UPCOMING') -- history is never rewritten."""
+    weekdays = serializers.ListField(
+        child=serializers.IntegerField(min_value=1, max_value=7), min_length=1
+    )
+
+    def validate_weekdays(self, value):
+        if len(set(value)) != len(value):
+            raise serializers.ValidationError('weekdays must not contain duplicates.')
+        if len(value) > 6:
+            raise serializers.ValidationError('At least one rest day is required.')
+        return value
+
+
 class GoalWeightRecommendationRequestSerializer(serializers.Serializer):
     """Input for `PlanViewSet.recommended_goal_weight` -- just enough to compute a
     safe-paced goal via `plan_generator.recommend_goal_weight`."""

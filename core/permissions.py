@@ -51,6 +51,33 @@ class IsTrainer(permissions.BasePermission):
             status='ACTIVE'
         ).exists()
 
+class IsSuperAdmin(permissions.BasePermission):
+    """
+    Ensures request.user holds the platform-wide SUPER_ADMIN role.
+    Unlike the other checks here, this is not scoped to any gym.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and request.user.is_super_admin)
+
+class IsPlatformGymOwner(permissions.BasePermission):
+    """
+    Ensures request.user holds the platform-wide GYM_OWNER role (the
+    account-level identity chosen at signup / granted on gym creation).
+    Distinct from IsGymOwner, which checks gym-scoped GymMembership.role.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and request.user.is_gym_owner)
+
+class IsPlatformTrainer(permissions.BasePermission):
+    """
+    Ensures request.user holds the platform-wide TRAINER role (the
+    account-level identity chosen at signup / granted on invitation
+    acceptance). Distinct from IsTrainer, which checks gym-scoped
+    GymMembership.role.
+    """
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and request.user.is_trainer)
+
 class IsTrainerForClient(permissions.BasePermission):
     """
     Verifies that request.user is actively assigned to the client.

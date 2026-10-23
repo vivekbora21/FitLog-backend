@@ -26,4 +26,4 @@ services:
       - key: DATABASE_URL
         sync: false   # paste your Neon connection string (Neon offers a permanent free Postgres tier)
       - key: SEED_ON_BUILD
-        value: "true" # seeds exercises catalog and demo data during build
+        value: "false" # never create shared demo accounts during release builds

@@ -221,6 +221,36 @@ class JourneyDetailTests(TestCase):
         self.assertEqual(detail_res.status_code, 200)
         self.assertIn('days', detail_res.data)
 
+    def test_journey_detail_uses_effective_end_date_after_extension(self):
+        """A plan extension only updates effective_end_date, not duration_days.
+        journey_detail's end_date/completion_rate_pct must follow the extended
+        (effective) duration, not the stale raw one, or it drifts from reality."""
+        routine = Routine.objects.create(name='Push Day Routine', user=self.user, created_by=self.user)
+        start_date = timezone.localdate() - timedelta(days=20)
+        program = JourneyProgram.objects.create(
+            user=self.user, name='Journey', mode='CUT',
+            start_date=start_date, duration_days=7, current_day=8, active=True,
+            effective_end_date=start_date + timedelta(days=13),  # extended well past the raw 7-day duration
+        )
+        for day_number in range(1, 9):
+            session = WorkoutSession.objects.create(
+                user=self.user, title=f'Day {day_number}',
+                started_at=timezone.make_aware(timezone.datetime.combine(
+                    start_date + timedelta(days=day_number - 1), timezone.datetime.min.time().replace(hour=9)
+                )),
+                completed_at=timezone.make_aware(timezone.datetime.combine(
+                    start_date + timedelta(days=day_number - 1), timezone.datetime.min.time().replace(hour=10)
+                )),
+            )
+            ProgramDay.objects.create(
+                program=program, day_number=day_number, routine=routine,
+                label=f'Day {day_number}', status='COMPLETED', completed_session=session,
+            )
+
+        res = self.client.get(f'/api/workouts/sessions/journey/{program.id}/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['summary']['completion_rate_pct'], round((8 / 14) * 100))
+
     def test_journey_detail_404_for_missing_journey(self):
         res = self.client.get('/api/workouts/sessions/journey/00000000-0000-0000-0000-000000000000/')
         self.assertEqual(res.status_code, 404)
@@ -460,6 +490,31 @@ class DayStatusTests(TestCase):
         res = self.client.get('/api/workouts/sessions/day-status/', {'date': '2026-03-03'})
         self.assertTrue(res.data['is_already_done'])
         self.assertTrue(res.data['program_day_completed'])
+
+    def test_out_of_order_completion_matches_real_session_date_not_offset(self):
+        """A day completed out of order must be keyed by its real session date,
+        not a naive start_date + day_number offset (the bug this fix addresses)."""
+        routine = Routine.objects.create(name='Push Day Routine', user=self.user, created_by=self.user)
+        program = JourneyProgram.objects.create(
+            user=self.user, name='Journey', mode='CUT',
+            start_date=timezone.datetime(2026, 4, 1).date(), duration_days=7, current_day=1, active=True,
+        )
+        # Day 2 (naive offset -> 2026-04-02) is actually completed a day late, on 2026-04-03.
+        late_session = WorkoutSession.objects.create(
+            user=self.user, title='Pull Day',
+            started_at=timezone.make_aware(timezone.datetime(2026, 4, 3, 9, 0, 0)),
+            completed_at=timezone.make_aware(timezone.datetime(2026, 4, 3, 10, 0, 0)),
+        )
+        ProgramDay.objects.create(
+            program=program, day_number=2, routine=routine, label='Day 2',
+            status='COMPLETED', completed_session=late_session,
+        )
+        # The naive offset date (04-02) must NOT be reported as done.
+        res_offset_date = self.client.get('/api/workouts/sessions/day-status/', {'date': '2026-04-02'})
+        self.assertFalse(res_offset_date.data['program_day_completed'])
+        # The real completion date (04-03) must be reported as done.
+        res_real_date = self.client.get('/api/workouts/sessions/day-status/', {'date': '2026-04-03'})
+        self.assertTrue(res_real_date.data['program_day_completed'])
 
     def test_defaults_to_today_without_date_param(self):
         res = self.client.get('/api/workouts/sessions/day-status/')
@@ -714,6 +769,62 @@ class FitLogConsistencyRemediationTests(TestCase):
         self.assertEqual(routine.exercises.count(), 2)
         re1.refresh_from_db()
         self.assertEqual(re1.target_sets, 4)
+
+    def test_edit_program_day_overrides_only_that_day(self):
+        incline = Exercise.objects.create(
+            name='Incline Dumbbell Press',
+            slug='incline-db-press-edit-rem',
+            primary_muscle=self.chest,
+            equipment=self.barbell,
+            instructions='Press dumbbells on incline.',
+        )
+        shared_routine = Routine.objects.create(user=self.user, name='Push Rotation')
+        RoutineExercise.objects.create(
+            routine=shared_routine, exercise=self.bench, order=1, target_sets=3, target_reps='10', rest_seconds=60
+        )
+        program = JourneyProgram.objects.create(
+            user=self.user, name='Edit Plan', mode='CUT',
+            start_date=timezone.localdate(), duration_days=14, current_day=1, active=True,
+        )
+        # Both days reuse the same Routine, the way a weekly rotation does.
+        day1 = ProgramDay.objects.create(program=program, day_number=1, routine=shared_routine, label='Push A', status='UPCOMING')
+        day2 = ProgramDay.objects.create(program=program, day_number=2, routine=shared_routine, label='Push B', status='UPCOMING')
+
+        res = self.client.post('/api/workouts/sessions/edit-program-day/', {
+            'day_number': 1,
+            'exercises': [
+                {
+                    'exercise_id': str(incline.id),
+                    'target_sets': 5,
+                    'target_reps': '6-8',
+                    'rest_seconds': 120,
+                    'target_rpe': 9,
+                    'suggested_weight_kg': 40,
+                    'notes': 'Heavier today',
+                },
+            ],
+        }, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        exercises = res.data['routine_details']['exercises']
+        self.assertEqual(len(exercises), 1)
+        self.assertEqual(exercises[0]['exercise_name'], 'Incline Dumbbell Press')
+        self.assertEqual(exercises[0]['target_sets'], 5)
+
+        day1.refresh_from_db()
+        self.assertIsNotNone(day1.workout_payload)
+
+        # Day 2 still shows the original shared-routine prescription -- unaffected.
+        day2.refresh_from_db()
+        self.assertIsNone(day2.workout_payload)
+        res2 = self.client.get('/api/workouts/sessions/plan/')
+        self.assertEqual(res2.status_code, 200)
+        day2_data = next(d for d in res2.data['days'] if d['day_number'] == 2)
+        self.assertEqual(day2_data['routine_details']['exercises'][0]['exercise_name'], 'Barbell Bench Press')
+
+        # The shared Routine template itself was never mutated.
+        shared_routine.refresh_from_db()
+        self.assertEqual(shared_routine.exercises.count(), 1)
+        self.assertEqual(shared_routine.exercises.first().exercise_id, self.bench.id)
 
     def test_date_003_future_plan_pre_start_flags(self):
         future_start = timezone.localdate() + timedelta(days=3)

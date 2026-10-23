@@ -74,6 +74,37 @@ class TimezoneMiddlewareTests(TestCase):
         res = client.patch('/api/auth/me/', {'profile': {'timezone': 'Not/AZone'}}, format='json')
         self.assertEqual(res.status_code, 400)
 
+    @patch('django.utils.timezone.now')
+    def test_export_filename_uses_member_local_date_across_midnight(self, mock_now):
+        # 2026-01-01 19:00:00 UTC is:
+        # - 2026-01-02 00:30:00 in Asia/Kolkata (past midnight)
+        # - 2026-01-01 14:00:00 in America/New_York (same day)
+        # - 2026-01-01 19:00:00 in UTC
+        mock_now.return_value = self.FIXED_NOW
+
+        _, kolkata_client = self._authed_client('export-ist@example.com', 'export-ist-user', 'Asia/Kolkata')
+        res_ist = kolkata_client.get('/api/auth/export-data/')
+        self.assertEqual(res_ist.status_code, 200)
+        self.assertIn('filename="fitlog-export-2026-01-02.pdf"', res_ist['Content-Disposition'])
+
+        _, ny_client = self._authed_client('export-ny@example.com', 'export-ny-user', 'America/New_York')
+        res_ny = ny_client.get('/api/auth/export-data/')
+        self.assertEqual(res_ny.status_code, 200)
+        self.assertIn('filename="fitlog-export-2026-01-01.pdf"', res_ny['Content-Disposition'])
+
+        _, utc_client = self._authed_client('export-utc@example.com', 'export-utc-user', 'UTC')
+        res_utc = utc_client.get('/api/auth/export-data/')
+        self.assertEqual(res_utc.status_code, 200)
+        self.assertIn('filename="fitlog-export-2026-01-01.pdf"', res_utc['Content-Disposition'])
+
+    @patch('django.utils.timezone.now')
+    def test_export_filename_honors_x_timezone_header(self, mock_now):
+        mock_now.return_value = self.FIXED_NOW
+        _, utc_client = self._authed_client('header-tz@example.com', 'header-tz-user', 'UTC')
+        res = utc_client.get('/api/auth/export-data/', HTTP_X_TIMEZONE='Asia/Kolkata')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('filename="fitlog-export-2026-01-02.pdf"', res['Content-Disposition'])
+
 
 class FitLogCoreTests(TestCase):
     def setUp(self):

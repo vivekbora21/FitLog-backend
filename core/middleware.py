@@ -17,15 +17,16 @@ class TimezoneMiddleware:
         self.jwt_auth = JWTAuthentication()
 
     def __call__(self, request):
-        tz_name = None
-        try:
-            result = self.jwt_auth.authenticate(request)
-        except (TokenError, InvalidToken):
-            result = None
-        if result is not None:
-            user, _ = result
-            profile = getattr(user, 'profile', None)
-            tz_name = getattr(profile, 'timezone', None)
+        tz_name = request.META.get('HTTP_X_TIMEZONE')
+        if not tz_name:
+            try:
+                result = self.jwt_auth.authenticate(request)
+            except (TokenError, InvalidToken):
+                result = None
+            if result is not None:
+                user, _ = result
+                profile = getattr(user, 'profile', None)
+                tz_name = getattr(profile, 'timezone', None)
 
         if tz_name:
             COMMON_TIMEZONE_ALIASES = {

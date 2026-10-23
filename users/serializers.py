@@ -7,7 +7,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone as django_timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import User, UserProfile
+from .models import User, UserProfile, Role
 
 _VALID_TIMEZONES = available_timezones()
 
@@ -65,13 +65,19 @@ class UserSerializer(serializers.ModelSerializer):
     profile = UserProfileSerializer(read_only=True)
     full_name = serializers.SerializerMethodField()
     memberships = serializers.SerializerMethodField()
+    role = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ['id', 'email', 'username', 'first_name', 'last_name', 'full_name', 'avatar_url', 'profile', 'memberships']
+        fields = ['id', 'email', 'phone', 'username', 'first_name', 'last_name', 'full_name', 'avatar_url', 'profile', 'memberships', 'role']
 
     def get_full_name(self, obj):
         return obj.get_full_name() or obj.username
+
+    def get_role(self, obj):
+        if obj.is_super_admin:
+            return 'SUPER_ADMIN'
+        return obj.role.name if obj.role_id else 'USER'
 
     def get_memberships(self, obj):
         from memberships.models import GymMembership
@@ -169,6 +175,7 @@ class FitLogTokenObtainPairSerializer(TokenObtainPairSerializer):
             'first_name': user.first_name,
             'last_name': user.last_name,
             'full_name': user.get_full_name() or user.username,
+            'role': 'SUPER_ADMIN' if user.is_super_admin else (user.role.name if user.role_id else 'USER'),
         }
         return data
 
@@ -216,10 +223,16 @@ class RegisterSerializer(serializers.ModelSerializer):
         allow_blank=True
     )
     username = serializers.CharField(required=False, allow_blank=True)
+    account_type = serializers.ChoiceField(
+        choices=[Role.USER, Role.GYM_OWNER, Role.TRAINER],
+        required=False,
+        default=Role.USER,
+        error_messages={'invalid_choice': 'Please select a valid account type.'}
+    )
 
     class Meta:
         model = User
-        fields = ['email', 'username', 'password', 'confirm_password', 'first_name', 'last_name']
+        fields = ['email', 'username', 'password', 'confirm_password', 'first_name', 'last_name', 'account_type']
 
     def validate_first_name(self, value):
         cleaned = value.strip()
@@ -281,6 +294,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         validated_data.pop('confirm_password', None)
+        account_type = validated_data.pop('account_type', Role.USER)
         email = validated_data['email']
         base_username = validated_data.get('username') or email
         username = base_username[:150]
@@ -291,12 +305,14 @@ class RegisterSerializer(serializers.ModelSerializer):
             username = f"{original_username[:150-len(suffix)]}{suffix}"
             counter += 1
 
+        role, _ = Role.objects.get_or_create(name=account_type)
         user = User.objects.create_user(
             email=email,
             username=username,
             password=validated_data['password'],
             first_name=validated_data['first_name'],
-            last_name=validated_data['last_name']
+            last_name=validated_data['last_name'],
+            role=role
         )
         UserProfile.objects.create(user=user)
         return user

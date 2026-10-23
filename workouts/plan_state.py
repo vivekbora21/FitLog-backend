@@ -11,7 +11,7 @@ def _scheduled_date(program, day):
 
 
 def _is_rest_day(day):
-    if day.status == 'REST':
+    if day.status == 'REST' or day.is_optional:
         return True
     routine_name = (day.routine.name if getattr(day, 'routine', None) else '').lower()
     return 'rest' in routine_name or 'recovery' in routine_name
@@ -36,16 +36,6 @@ def reconcile_plan(program: JourneyProgram, today: date | None = None):
         changed_program.append('effective_end_date')
 
     days = list(program.days.select_related('routine', 'completed_session').all())
-    
-    # DATE-002: Synchronize current_day to earliest unfinished prescription if a completed day was cleared
-    earliest_unfinished = None
-    for d in days:
-        if not _is_rest_day(d) and d.status != 'COMPLETED' and not d.completed_session_id:
-            earliest_unfinished = d
-            break
-    if earliest_unfinished and program.current_day > earliest_unfinished.day_number:
-        program.current_day = earliest_unfinished.day_number
-        changed_program.append('current_day')
 
     for day in days:
         scheduled = _scheduled_date(program, day)
@@ -56,18 +46,23 @@ def reconcile_plan(program: JourneyProgram, today: date | None = None):
         if _is_rest_day(day):
             continue
 
-        # Current and future program days are not overdue/missed;
-        # restore any that were mistakenly marked MISSED in the past.
-        if day.day_number >= program.current_day:
-            if day.status == 'MISSED' and not day.completed_session_id:
-                day.status = 'UPCOMING'
-                day.save(update_fields=['status', 'updated_at'])
-            continue
-
-        # Past days (day_number < current_day) that were never completed:
+        # Reconciliation is monotonic: once a day is explicitly MISSED it is
+        # historical state, not an unfinished draft to rewind or erase.
+        # Any UPCOMING day whose scheduled date has passed with no log is
+        # missed, regardless of where current_day happens to sit — a user
+        # who stops logging must not freeze their missed days forever.
         if scheduled < today and day.status == 'UPCOMING' and not day.completed_session_id:
             day.status = 'MISSED'
             day.save(update_fields=['status', 'updated_at'])
+
+    # Keep current_day in sync with the newly-reconciled statuses: it should
+    # always point at the earliest day that is still open, so "today" lookups
+    # and the calendar view don't stay stuck behind days just marked MISSED.
+    open_days = sorted((d for d in days if d.status == 'UPCOMING'), key=lambda d: d.day_number)
+    new_current_day = open_days[0].day_number if open_days else program.duration_days + 1
+    if new_current_day != program.current_day:
+        program.current_day = new_current_day
+        changed_program.append('current_day')
 
     if today >= effective_end and program.plan_status != 'COMPLETED':
         program.plan_status = 'COMPLETED'

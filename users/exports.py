@@ -264,7 +264,7 @@ def build_export_pdf(user) -> bytes:
     flow = []
 
     display_name = user.get_full_name() or user.username
-    generated_at = timezone.now().strftime('Generated %d %b %Y, %H:%M')
+    generated_at = timezone.localtime(timezone.now()).strftime('Generated %d %b %Y, %H:%M')
     flow.append(_banner(display_name, user.email, generated_at))
     flow.append(Spacer(1, 5 * mm))
 

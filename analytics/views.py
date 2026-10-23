@@ -322,15 +322,42 @@ class DashboardStatsView(APIView):
                     d_key = pd.completed_session.started_at.date().strftime('%Y-%m-%d')
                     program_days_map[d_key] = pd
 
-            # Upcoming days (today included) haven't happened yet, so project them
-            # forward from today/current_day instead of from day 1 - that keeps the
-            # forecast from drifting further every time a day is skipped, and guarantees
-            # today's cell always matches the day the Workout tab shows as "today".
+            # A day already resolved to MISSED is historical state tied to its real,
+            # already-past scheduled date (reconcile_plan only ever marks a day MISSED
+            # once `scheduled_date < today` - see plan_state.py) - it must be placed
+            # there, never re-projected forward, or an out-of-order MISSED day (one
+            # whose day_number sits above current_day) lands on a future calendar cell
+            # and renders as "Skipped" before it has even happened.
             for pd in all_program_days:
-                if pd.completed_session_id or pd.day_number < program.current_day:
+                if pd.completed_session_id or pd.status != 'MISSED':
                     continue
-                projected = today + timedelta(days=pd.day_number - program.current_day)
-                program_days_map.setdefault(projected.strftime('%Y-%m-%d'), pd)
+                missed_date = pd.scheduled_date or (program.start_date + timedelta(days=pd.day_number - 1))
+                program_days_map.setdefault(missed_date.strftime('%Y-%m-%d'), pd)
+
+            # Remaining upcoming days (today included) haven't happened yet, so project
+            # them forward from today/current_day instead of from day 1 - that keeps the
+            # forecast from drifting further every time a day is skipped. Each day's real
+            # weekday (fixed at creation - see plan_generator.generate_roadmap) is kept
+            # intact rather than sliding with current_day's offset: a day authored as a
+            # Sunday rest day must still land on a real Sunday once the forecast catches
+            # up, not on whatever weekday today happens to be. Days are placed in
+            # day_number order onto the earliest free date, on or after today, whose
+            # weekday matches - so the ordering (and, usually, today's own cell) is still
+            # preserved whenever the member isn't behind.
+            upcoming = sorted(
+                (pd for pd in all_program_days
+                 if not pd.completed_session_id and pd.status != 'MISSED' and pd.day_number >= program.current_day),
+                key=lambda pd: pd.day_number,
+            )
+            cursor = today
+            for pd in upcoming:
+                original_date = pd.scheduled_date or (program.start_date + timedelta(days=pd.day_number - 1))
+                target_weekday = original_date.weekday()
+                candidate = cursor
+                while candidate.weekday() != target_weekday:
+                    candidate += timedelta(days=1)
+                program_days_map.setdefault(candidate.strftime('%Y-%m-%d'), pd)
+                cursor = candidate + timedelta(days=1)
 
         calendar_days = {}
         curr_d = cal_start
@@ -373,6 +400,19 @@ class DashboardStatsView(APIView):
                     c_status = 'REST'
                 elif pd.status == 'MISSED':
                     c_status = 'SKIPPED'
+
+            if (
+                c_status == 'UPCOMING'
+                and curr_d < today
+                and program and program.start_date
+                and program.start_date <= curr_d <= (program.effective_end_date or program.start_date)
+            ):
+                # BUG-14: a past day inside the active plan's window with no session,
+                # no self-reported log, and no resolved ProgramDay (the gap left behind
+                # once the plan is "stuck" on an earlier, unfinished day — see the
+                # program_days_map comment above) must not render identically to a
+                # future day.
+                c_status = 'SKIPPED'
 
             calendar_days[k] = {
                 'date': k,
@@ -522,7 +562,7 @@ class DashboardStatsView(APIView):
                 'weekly_workouts_target': weekly_workouts_target,
                 'program_day': program.current_day if program else None,
                 'program_length': program.duration_days if program else None,
-                'program_completion_percent': round(((program.current_day - 1) / program.duration_days) * 100, 1) if program else 0,
+                'program_completion_percent': plan_state['calendar_progress_percent'] if program and plan_state else 0,
                 'plan_state': plan_state,
             },
             'journey_pacing': pacing_data,
@@ -587,7 +627,12 @@ class CalendarDayStatusView(APIView):
                 day_num = program.current_day
             else:
                 day_num = (target_date - program.start_date).days + 1
-            if 1 <= day_num <= program.duration_days:
+            # Bound only below: day_num can legitimately exceed program.duration_days
+            # once a plan extension has added make-up ProgramDay rows past the
+            # original duration — the queryset lookup below already returns nothing
+            # for a day_num with no matching row, so an upper bound here only risks
+            # silently no-oping on a valid extension day.
+            if day_num >= 1:
                 pd = program.days.filter(day_number=day_num).first()
                 if pd:
                     if new_status == 'COMPLETED':
@@ -599,12 +644,15 @@ class CalendarDayStatusView(APIView):
                     elif new_status == 'CLEAR':
                         pd.status = 'UPCOMING'
                         pd.completed_session = None
-                        pd.save(update_fields=['status', 'completed_session', 'updated_at'])
                         if day_num <= program.current_day:
                             program.current_day = day_num
                             program.save(update_fields=['current_day', 'updated_at'])
-                    else:
-                        pd.save(update_fields=['status', 'updated_at'])
+
+                    # Persist every status transition. Previously COMPLETED,
+                    # REST, and SKIPPED only changed the in-memory instance;
+                    # the response looked successful while the database stayed
+                    # UPCOMING.
+                    pd.save(update_fields=['status', 'completed_session', 'updated_at'])
 
                     if pd.status in ('COMPLETED', 'MISSED', 'REST') and day_num == program.current_day:
                         next_day = program.days.filter(

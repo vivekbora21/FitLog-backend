@@ -1,7 +1,7 @@
 import os
 import uuid
 from datetime import date, timedelta
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from django.db import transaction
 
@@ -23,7 +23,9 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         self.stdout.write("Starting FitLog database seeding...")
 
-        demo_password = os.environ.get('FITLOG_DEMO_PASSWORD', 'fitlog123')
+        demo_password = os.environ.get('FITLOG_DEMO_PASSWORD')
+        if not demo_password:
+            raise CommandError('FITLOG_DEMO_PASSWORD must be set explicitly before seeding demo accounts.')
 
         # 1. Muscle Groups
         muscle_names = [
@@ -494,7 +496,7 @@ class Command(BaseCommand):
             )
 
         self.stdout.write(self.style.SUCCESS("FitLog database successfully seeded with all domain models and personas!"))
-        self.stdout.write(f"Personas configured with default demo credentials.")
+        self.stdout.write("Persona accounts were configured with the explicitly supplied seed password.")
         self.stdout.write(f"1. Gym Owner: owner@apexfit.com")
         self.stdout.write(f"2. Trainer: coach.marcus@apexfit.com")
         self.stdout.write(f"3. Member: alex.member@example.com")

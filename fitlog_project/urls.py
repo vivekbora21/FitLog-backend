@@ -6,11 +6,15 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from users.views import (
     RegisterView, LoginView, LogoutView, MeView, ChangePasswordView,
     PasswordResetRequestView, PasswordResetConfirmView, DeleteAccountView, ExportUserDataView,
+    AdminUserListView, AdminUserDetailView, AdminRoleListView,
 )
-from gyms.views import GymViewSet
-from memberships.views import GymMembershipViewSet, TrainerClientViewSet, GymInvitationViewSet, AcceptInvitationView
+from gyms.views import GymViewSet, GymBranchViewSet, GymHolidayViewSet
+from memberships.views import (
+    GymMembershipViewSet, TrainerClientViewSet, GymInvitationViewSet,
+    GymJoinRequestViewSet, AcceptInvitationView, DeclineInvitationView,
+)
 from exercises.views import ExerciseViewSet, MuscleGroupViewSet, EquipmentTypeViewSet
-from workouts.views import WorkoutSessionViewSet, RoutineViewSet, AssignedWorkoutViewSet, CardioEntryViewSet, CalorieBurnHistoryView
+from workouts.views import WorkoutSessionViewSet, RoutineViewSet, AssignedWorkoutViewSet, CardioEntryViewSet, CalorieBurnHistoryView, CreateWorkoutPlanView
 from nutrition.views import NutritionDayView, MealEntryViewSet, MacroTargetView, FoodViewSet, RecommendedMacroTargetView, RecentFoodsView, RepeatYesterdayView, NutritionHistoryView, MealPlanOptionsView
 from progress.views import WeightEntryViewSet, BodyMeasurementViewSet, PersonalRecordViewSet, DailyLogViewSet, ProgressPhotoViewSet, PersonalRecordTrendView
 from notifications.views import NotificationViewSet
@@ -20,9 +24,12 @@ from plans.views import PlanViewSet
 
 router = DefaultRouter()
 router.register(r'gyms', GymViewSet, basename='gym')
+router.register(r'gym-branches', GymBranchViewSet, basename='gym-branch')
+router.register(r'gym-holidays', GymHolidayViewSet, basename='gym-holiday')
 router.register(r'memberships', GymMembershipViewSet, basename='membership')
 router.register(r'trainer-clients', TrainerClientViewSet, basename='trainer-client')
 router.register(r'invitations', GymInvitationViewSet, basename='invitation')
+router.register(r'join-requests', GymJoinRequestViewSet, basename='join-request')
 router.register(r'exercises', ExerciseViewSet, basename='exercise')
 router.register(r'muscle-groups', MuscleGroupViewSet, basename='muscle-group')
 router.register(r'equipment-types', EquipmentTypeViewSet, basename='equipment-type')
@@ -56,8 +63,14 @@ urlpatterns = [
     path('api/auth/delete-account/', DeleteAccountView.as_view(), name='delete_account'),
     path('api/auth/export-data/', ExportUserDataView.as_view(), name='export_user_data'),
 
+    # Admin Portal Endpoints
+    path('api/admin/users/', AdminUserListView.as_view(), name='admin_user_list'),
+    path('api/admin/users/<int:pk>/', AdminUserDetailView.as_view(), name='admin_user_detail'),
+    path('api/admin/roles/', AdminRoleListView.as_view(), name='admin_role_list'),
+
     # Custom Domain Actions
     path('api/invitations/<uuid:token>/accept/', AcceptInvitationView.as_view(), name='accept_invitation'),
+    path('api/invitations/<uuid:token>/decline/', DeclineInvitationView.as_view(), name='decline_invitation'),
     path('api/nutrition/macro-targets/', MacroTargetView.as_view(), name='macro_targets'),
     path('api/nutrition/macro-targets/recommended/', RecommendedMacroTargetView.as_view(), name='macro_targets_recommended'),
     path('api/nutrition/meal-plan-options/', MealPlanOptionsView.as_view(), name='meal_plan_options'),
@@ -66,6 +79,7 @@ urlpatterns = [
     path('api/nutrition/history/', NutritionHistoryView.as_view(), name='nutrition_history'),
     path('api/nutrition-history/', NutritionHistoryView.as_view(), name='nutrition_history_alt'),
     path('api/workouts/calorie-history/', CalorieBurnHistoryView.as_view(), name='calorie_burn_history'),
+    path('api/workouts/plans/', CreateWorkoutPlanView.as_view(), name='create_workout_plan'),
     path('api/analytics/dashboard/', DashboardStatsView.as_view(), name='dashboard_stats'),
     path('api/analytics/journey-status/', JourneyPacingStatusView.as_view(), name='journey_pacing_status'),
     path('api/analytics/calendar-day-status/', CalendarDayStatusView.as_view(), name='calendar_day_status'),
