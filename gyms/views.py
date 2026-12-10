@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Prefetch, Q
 from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -35,7 +35,11 @@ class GymViewSet(viewsets.ModelViewSet):
         return Gym.objects.filter(
             memberships__user=self.request.user,
             memberships__status='ACTIVE'
-        ).distinct()
+        ).distinct().prefetch_related('branches', 'equipment').annotate(
+            # distinct=True avoids inflation from the memberships__user/status
+            # join already present in the filter() above.
+            active_members_count=Count('memberships', filter=Q(memberships__status='ACTIVE'), distinct=True)
+        )
 
     def perform_create(self, serializer):
         name = serializer.validated_data.get('name')
@@ -76,7 +80,15 @@ class GymViewSet(viewsets.ModelViewSet):
         qs = Gym.objects.all()
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(city__icontains=search))
-        qs = qs.order_by('name')
+        qs = qs.order_by('name').prefetch_related(
+            Prefetch('branches', queryset=GymBranch.objects.filter(is_active=True), to_attr='active_branches')
+        ).annotate(
+            active_members_count=Count('memberships', filter=Q(memberships__status='ACTIVE'), distinct=True)
+        )
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            serializer = GymDirectorySerializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
         serializer = GymDirectorySerializer(qs, many=True)
         return Response(serializer.data)
 

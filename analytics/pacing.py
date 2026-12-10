@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from django.db import models
 from django.utils import timezone
 from progress.models import WeightEntry, PersonalRecord, BodyMeasurement, DailyLog
-from workouts.models import JourneyProgram, ProgramDay, WorkoutSession
+from workouts.models import JourneyProgram, ProgramDay, WorkoutSession, CardioEntry
 from nutrition.models import NutritionDay
 from nutrition.targets import get_or_create_macro_target, sleep_target_label, steps_target_label, weekly_workouts_target as resolve_weekly_workouts
 
@@ -648,6 +648,92 @@ def calculate_journey_pacing(user, program=None):
         },
         'trajectory_curve': trajectory_curve,
     }
+
+
+def calculate_resilience_streak(user, today, ninety_days_ago, activity_dates, weights, daily_logs_map, calendar_days, program_days_map):
+    """
+    Resilient streak calculation: counts active engagement days and preserves
+    streaks across scheduled rest days (up to 2 consecutive rest days before
+    the streak breaks).
+
+    `activity_dates`, `daily_logs_map`, `calendar_days` and `program_days_map`
+    are the dashboard's own precomputed lookups (keyed by 'YYYY-MM-DD'
+    strings), reused here instead of re-querying/rebuilding them.
+    """
+    weight_date_strs = {w.date.strftime('%Y-%m-%d') for w in weights}
+    cardio_date_strs = {
+        c.strftime('%Y-%m-%d')
+        for c in CardioEntry.objects.filter(user=user, date__gte=ninety_days_ago, completed=True).values_list('date', flat=True)
+    }
+    nutrition_logged_strs = {
+        d.strftime('%Y-%m-%d') for d in NutritionDay.objects.filter(
+            user=user, date__gte=ninety_days_ago, date__lte=today
+        ).filter(
+            models.Q(meals__isnull=False) | models.Q(water_consumed_ml__gt=0)
+        ).values_list('date', flat=True).distinct()
+    }
+
+    def is_day_active(date_key):
+        if activity_dates.get(date_key):
+            return True
+        if date_key in cardio_date_strs or date_key in nutrition_logged_strs or date_key in weight_date_strs:
+            return True
+        dl = daily_logs_map.get(date_key)
+        if dl and (dl.steps or dl.sleep_hours or dl.day_status == 'COMPLETED'):
+            return True
+        return False
+
+    def is_day_rest(date_key):
+        c_info = calendar_days.get(date_key)
+        if c_info and c_info.get('status') == 'REST':
+            return True
+        dl = daily_logs_map.get(date_key)
+        if dl and (dl.day_status == 'REST' or (dl.recovery_notes and ('rest' in dl.recovery_notes.lower() or 'recovery' in dl.recovery_notes.lower()))):
+            return True
+        pd = program_days_map.get(date_key)
+        if pd:
+            r_name = (pd.routine.name if pd.routine else pd.label or '').lower()
+            if pd.status == 'REST' or pd.is_optional or 'rest' in r_name or 'recovery' in r_name:
+                return True
+        return False
+
+    streak = 0
+    active_days_count = 0
+    consecutive_rest = 0
+
+    today_str = today.strftime('%Y-%m-%d')
+    today_active = is_day_active(today_str)
+    today_rest = is_day_rest(today_str)
+    yesterday_str = (today - timedelta(days=1)).strftime('%Y-%m-%d')
+    yesterday_qualified = is_day_active(yesterday_str) or is_day_rest(yesterday_str)
+
+    if today_active:
+        check_date = today
+    elif today_rest and yesterday_qualified:
+        check_date = today
+    else:
+        check_date = today - timedelta(days=1)
+
+    while check_date >= ninety_days_ago:
+        k = check_date.strftime('%Y-%m-%d')
+        if is_day_active(k):
+            streak += 1
+            active_days_count += 1
+            consecutive_rest = 0
+        elif is_day_rest(k):
+            if consecutive_rest < 2:
+                streak += 1
+                consecutive_rest += 1
+            else:
+                break
+        else:
+            break
+        check_date -= timedelta(days=1)
+
+    if active_days_count == 0:
+        streak = 0
+
+    return streak
 
 
 def _generate_copilot_insight(

@@ -1,10 +1,10 @@
 import uuid
 from core.query_params import apply_date_range
 from datetime import date, timedelta
-from collections import Counter
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
+from core.exceptions import Conflict
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.utils import timezone
@@ -28,7 +28,8 @@ from analytics.pacing import (
     calculate_journey_pacing,
     DEFAULT_WEEKLY_RATES,
 )
-from .plan_state import reconcile_plan, build_plan_state
+from .plan_state import reconcile_plan, build_plan_state, sync_current_day
+from .aggregates import compute_session_aggregates
 
 class WorkoutSessionViewSet(viewsets.ModelViewSet):
     serializer_class = WorkoutSessionSerializer
@@ -42,7 +43,9 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             # Check if requesting user is assigned trainer for this client and client shared workouts
             is_coach = TrainerClientAssignment.objects.filter(
                 trainer_membership__user=user,
+                trainer_membership__status='ACTIVE',
                 client_membership__user_id=client_id,
+                client_membership__status='ACTIVE',
                 is_active=True,
                 client_membership__share_workouts_with_trainers=True
             ).exists()
@@ -79,10 +82,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 pd.completed_session = None
                 pd.save(update_fields=['status', 'completed_session', 'updated_at'])
                 if pd.program.active:
-                    first_incomplete = pd.program.days.exclude(status='COMPLETED').order_by('day_number').first()
-                    if first_incomplete:
-                        pd.program.current_day = first_incomplete.day_number
-                        pd.program.save(update_fields=['current_day', 'updated_at'])
+                    sync_current_day(pd.program)
                     reconcile_plan(pd.program)
             recompute_personal_records(user, exercise_ids)
 
@@ -153,7 +153,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             try:
                 target_date = date.fromisoformat(requested_date_str)
             except ValueError:
-                return Response({'detail': 'Invalid date format (use YYYY-MM-DD).'}, status=status.HTTP_400_BAD_REQUEST)
+                raise ValidationError('Invalid date format (use YYYY-MM-DD).')
         else:
             target_date = timezone.localdate()
 
@@ -229,7 +229,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         try:
             requested = date.fromisoformat(date_str) if date_str else timezone.localdate()
         except ValueError:
-            return Response({'detail': 'Invalid date format (use YYYY-MM-DD).'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Invalid date format (use YYYY-MM-DD).')
 
         sessions = WorkoutSession.objects.filter(user=request.user, started_at__date=requested).order_by('started_at')
         session = sessions.first()
@@ -321,11 +321,11 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
     def extend_plan(self, request):
         program = JourneyProgram.objects.select_for_update().filter(user=request.user, active=True).first()
         if not program:
-            return Response({'error': 'No active plan.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('No active plan.')
         state = reconcile_plan(program)
         missed = list(program.days.select_related('routine').filter(status='MISSED').order_by('scheduled_date', 'day_number'))
         if program.extension_status != 'NONE' or program.plan_status != 'COMPLETED' or not missed:
-            return Response({'error': 'This plan is not eligible for extension.', 'plan_state': state}, status=status.HTTP_409_CONFLICT)
+            raise Conflict({'message': 'This plan is not eligible for extension.', 'plan_state': state})
 
         extension_days = len(missed)
         last_day = program.days.order_by('-scheduled_date', '-day_number').first()
@@ -359,7 +359,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
     def decline_plan_extension(self, request):
         program = JourneyProgram.objects.select_for_update().filter(user=request.user, active=True).first()
         if not program:
-            return Response({'error': 'No active plan.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('No active plan.')
         state = reconcile_plan(program)
         if program.plan_status != 'COMPLETED' or program.extension_status != 'NONE':
             return Response({'plan_state': state})
@@ -373,13 +373,13 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         day_number = request.data.get('day_number')
         new_status = request.data.get('status')
         if not day_number or new_status not in ('COMPLETED', 'MISSED', 'UPCOMING', 'REST'):
-            return Response({'error': 'day_number and valid status (COMPLETED, MISSED, UPCOMING, REST) required.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('day_number and valid status (COMPLETED, MISSED, UPCOMING, REST) required.')
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
-            return Response({'error': 'No active program.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('No active program.')
         pd = program.days.filter(day_number=int(day_number)).first()
         if not pd:
-            return Response({'error': 'Program day not found.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('Program day not found.')
         pd.status = new_status
         pd.save(update_fields=['status', 'updated_at'])
         if new_status in ('COMPLETED', 'MISSED', 'REST') and int(day_number) == program.current_day:
@@ -404,28 +404,25 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         routine_exercise_id = request.data.get('routine_exercise_id')
         new_exercise_id = request.data.get('exercise_id')
         if not day_number or not routine_exercise_id or not new_exercise_id:
-            return Response(
-                {'error': 'day_number, routine_exercise_id and exercise_id are required.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError('day_number, routine_exercise_id and exercise_id are required.')
 
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
-            return Response({'error': 'No active program.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('No active program.')
 
         program_day = program.days.filter(day_number=int(day_number)).select_related('routine').first()
         if not program_day:
-            return Response({'error': 'Program day not found.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('Program day not found.')
 
         routine_exercise = RoutineExercise.objects.filter(
             id=routine_exercise_id, routine_id=program_day.routine_id
         ).first()
         if not routine_exercise:
-            return Response({'error': "Exercise not found on this day's routine."}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound("Exercise not found on this day's routine.")
 
         new_exercise = Exercise.objects.filter(id=new_exercise_id).first()
         if not new_exercise:
-            return Response({'error': 'Replacement exercise not found.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('Replacement exercise not found.')
 
         if str(new_exercise.id) == str(routine_exercise.exercise_id):
             ProgramDayExerciseSwap.objects.filter(program_day=program_day, routine_exercise=routine_exercise).delete()
@@ -455,18 +452,15 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         day_number = request.data.get('day_number')
         exercises_data = request.data.get('exercises')
         if not day_number or not isinstance(exercises_data, list) or not exercises_data:
-            return Response(
-                {'error': 'day_number and a non-empty exercises list are required.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise ValidationError('day_number and a non-empty exercises list are required.')
 
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
-            return Response({'error': 'No active program.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('No active program.')
 
         program_day = program.days.filter(day_number=int(day_number)).first()
         if not program_day:
-            return Response({'error': 'Program day not found.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('Program day not found.')
 
         exercise_ids = [item.get('exercise_id') for item in exercises_data if item.get('exercise_id')]
         exercise_map = {
@@ -478,15 +472,12 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         for idx, item in enumerate(exercises_data):
             ex_obj = exercise_map.get(str(item.get('exercise_id')))
             if not ex_obj:
-                return Response(
-                    {'error': f"Exercise not found: {item.get('exercise_id')}"},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+                raise ValidationError(f"Exercise not found: {item.get('exercise_id')}")
             try:
                 target_sets = max(1, int(item.get('target_sets') or 3))
                 rest_seconds = max(0, int(item.get('rest_seconds') or 90))
             except (TypeError, ValueError):
-                return Response({'error': 'target_sets and rest_seconds must be numbers.'}, status=status.HTTP_400_BAD_REQUEST)
+                raise ValidationError('target_sets and rest_seconds must be numbers.')
 
             target_rpe = item.get('target_rpe')
             suggested_weight_kg = item.get('suggested_weight_kg')
@@ -494,7 +485,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 target_rpe = float(target_rpe) if target_rpe not in (None, '') else None
                 suggested_weight_kg = float(suggested_weight_kg) if suggested_weight_kg not in (None, '') else None
             except (TypeError, ValueError):
-                return Response({'error': 'target_rpe and suggested_weight_kg must be numbers.'}, status=status.HTTP_400_BAD_REQUEST)
+                raise ValidationError('target_rpe and suggested_weight_kg must be numbers.')
 
             payload_exercises.append({
                 'exercise': str(ex_obj.id),
@@ -550,7 +541,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
     def journey_detail(self, request, journey_id=None):
         program = JourneyProgram.objects.filter(user=request.user, id=journey_id).select_related('focus_exercise').first()
         if not program:
-            return Response({'error': 'Journey not found.'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('Journey not found.')
 
         plan_state = reconcile_plan(program)
 
@@ -623,45 +614,16 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             ).prefetch_related('exercises__sets', 'exercises__exercise__primary_muscle').order_by('started_at')
         )
 
-        total_volume_kg = round(sum(s.total_volume_kg() for s in all_sessions), 1)
-        total_sets = sum(
-            1 for s in all_sessions for we in s.exercises.all() for st in we.sets.all() if st.completed
-        )
-        total_training_minutes = round(sum(s.duration_seconds for s in all_sessions) / 60)
-        session_rpes = [s.overall_rpe for s in all_sessions if s.overall_rpe]
-        avg_session_rpe = round(sum(session_rpes) / len(session_rpes), 1) if session_rpes else None
-
-        best_session = max(all_sessions, key=lambda s: s.total_volume_kg(), default=None)
-        best_session_data = None
-        if best_session and best_session.total_volume_kg() > 0:
-            best_session_data = {
-                'title': best_session.title,
-                'date': best_session.started_at.strftime('%Y-%m-%d'),
-                'volume_kg': round(best_session.total_volume_kg(), 1),
-            }
-
-        muscle_counter = Counter()
-        for s in all_sessions:
-            for we in s.exercises.all():
-                completed_sets = sum(1 for st in we.sets.all() if st.completed)
-                if completed_sets and we.exercise.primary_muscle:
-                    muscle_counter[we.exercise.primary_muscle.name] += completed_sets
-        # No artificial cutoff here — the frontend paginates the full list.
-        muscle_breakdown = [
-            {'muscle': muscle, 'sets': count}
-            for muscle, count in muscle_counter.most_common()
-        ]
-
-        volume_trend = [
-            {
-                'date': s.started_at.strftime('%Y-%m-%d'),
-                'label': s.started_at.strftime('%b %d'),
-                'title': s.title,
-                'volume_kg': round(s.total_volume_kg(), 1),
-                'duration_min': round(s.duration_seconds / 60),
-            }
-            for s in all_sessions
-        ]
+        aggregates = compute_session_aggregates(all_sessions, today)
+        total_volume_kg = aggregates['total_volume_kg']
+        total_sets = aggregates['total_sets']
+        total_training_minutes = aggregates['total_training_minutes']
+        avg_session_rpe = aggregates['avg_session_rpe']
+        best_session_data = aggregates['best_session']
+        muscle_breakdown = aggregates['muscle_breakdown']
+        volume_trend = aggregates['volume_trend']
+        weekly_frequency = aggregates['weekly_frequency']
+        exercise_stats = aggregates['exercise_stats']
 
         # Fall back to the pacing engine's resolved baseline (nearest prior weigh-in, or
         # profile weight) when the program itself was started without a start weight.
@@ -731,66 +693,6 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             'label': f"{today_pct}% Cal / {today_meals_cnt} meals logged today" if today_meals_cnt > 0 else "No meals logged today",
             'is_on_track': today_cal <= target_cal,
         }
-
-        # Weekly training frequency and volume buckets
-        weekly_frequency = []
-        for w_idx in range(4):
-            w_start = today - timedelta(days=(3 - w_idx) * 7 + today.weekday())
-            w_end = w_start + timedelta(days=6)
-            w_sessions = [s for s in all_sessions if w_start <= s.started_at.date() <= w_end]
-            w_vol = round(sum(s.total_volume_kg() for s in w_sessions), 1)
-            w_dur = round(sum(s.duration_seconds for s in w_sessions) / 60)
-            w_sets = sum(1 for s in w_sessions for we in s.exercises.all() for st in we.sets.all() if st.completed)
-            wk_num = w_start.isocalendar()[1]
-            weekly_frequency.append({
-                'label': f"Wk {wk_num}",
-                'workout_count': len(w_sessions),
-                'volume_kg': w_vol,
-                'sets_count': w_sets,
-                'duration_minutes': w_dur,
-            })
-
-        # Aggregated Exercise Performance & Stats Table
-        exercise_agg = {}
-        for s in all_sessions:
-            for we in s.exercises.all():
-                ex_name = we.exercise.name
-                muscle = we.exercise.primary_muscle.name if we.exercise.primary_muscle else 'Full Body'
-                if ex_name not in exercise_agg:
-                    exercise_agg[ex_name] = {
-                        'exercise': ex_name,
-                        'category': muscle,
-                        'best_weight_kg': 0.0,
-                        'best_reps': 0,
-                        'total_volume_kg': 0.0,
-                        'estimated_1rm': 0.0,
-                        'best_date': s.started_at.strftime('%Y-%m-%d'),
-                    }
-                for st in we.sets.all():
-                    if st.completed:
-                        w = float(st.weight_kg)
-                        r = st.reps
-                        vol = w * r
-                        exercise_agg[ex_name]['total_volume_kg'] += vol
-                        e1rm = round(w * (1 + r / 30.0), 1) if r > 1 else w
-                        if w > exercise_agg[ex_name]['best_weight_kg'] or (w == exercise_agg[ex_name]['best_weight_kg'] and r > exercise_agg[ex_name]['best_reps']):
-                            exercise_agg[ex_name]['best_weight_kg'] = w
-                            exercise_agg[ex_name]['best_reps'] = r
-                            exercise_agg[ex_name]['best_date'] = s.started_at.strftime('%Y-%m-%d')
-                        if e1rm > exercise_agg[ex_name]['estimated_1rm']:
-                            exercise_agg[ex_name]['estimated_1rm'] = e1rm
-
-        exercise_stats = sorted(
-            [
-                {
-                    **item,
-                    'total_volume_kg': round(item['total_volume_kg'], 1),
-                }
-                for item in exercise_agg.values()
-            ],
-            key=lambda x: x['total_volume_kg'],
-            reverse=True
-        )[:15]
 
         summary = {
             'total_workouts': len(all_sessions),
@@ -879,16 +781,10 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
             else:
                 duration_days = int(data.get('duration_days'))
         except (ValueError, TypeError):
-            return Response(
-                {'detail': 'Provide duration_days or a valid end_date (YYYY-MM-DD).'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError('Provide duration_days or a valid end_date (YYYY-MM-DD).')
         min_days, max_days = JourneyProgram.MIN_DURATION_DAYS, JourneyProgram.MAX_DURATION_DAYS
         if not min_days <= duration_days <= max_days:
-            return Response(
-                {'detail': f'Plan length must be between {min_days} and {max_days} days (got {duration_days}).'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError(f'Plan length must be between {min_days} and {max_days} days (got {duration_days}).')
 
         name = data.get('name')
         if not name:
@@ -1212,7 +1108,7 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
             raise PermissionDenied('Only the assigning trainer or gym owner can provide feedback.')
         feedback = request.data.get('feedback', '')
         if not feedback:
-            return Response({'error': 'Feedback text is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Feedback text is required.')
 
         assigned.trainer_feedback = feedback
         assigned.feedback_date = timezone.now()

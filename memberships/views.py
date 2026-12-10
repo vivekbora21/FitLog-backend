@@ -214,6 +214,10 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
         membership.suspended_at = timezone.now()
         membership.updated_by = request.user
         membership.save(update_fields=['status', 'suspended_at', 'updated_by', 'updated_at'])
+        TrainerClientAssignment.objects.filter(
+            models.Q(trainer_membership=membership) | models.Q(client_membership=membership),
+            is_active=True,
+        ).update(is_active=False)
 
         AuditLog.objects.create(
             actor=request.user, gym=membership.gym, action='MEMBER_SUSPENDED',
@@ -601,7 +605,7 @@ class AcceptInvitationView(APIView):
             GymInvitation.objects.select_for_update(), token=token
         )
         if not invitation.is_valid():
-            return Response({'error': 'Invitation is invalid or has expired.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Invitation is invalid or has expired.')
 
         if request.user.email.casefold() != invitation.email.casefold():
             raise PermissionDenied('This invitation was issued to a different email address.')
@@ -664,7 +668,7 @@ class DeclineInvitationView(APIView):
             GymInvitation.objects.select_for_update(), token=token
         )
         if invitation.status != 'PENDING':
-            return Response({'error': 'Invitation is invalid or has expired.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Invitation is invalid or has expired.')
         if request.user.email.casefold() != invitation.email.casefold():
             raise PermissionDenied('This invitation was issued to a different email address.')
 

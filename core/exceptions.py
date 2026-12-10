@@ -1,4 +1,19 @@
+from rest_framework.exceptions import APIException
 from rest_framework.views import exception_handler as drf_exception_handler
+
+
+class Conflict(APIException):
+    """409 — the request conflicts with the current state of a resource."""
+    status_code = 409
+    default_detail = 'Request conflicts with the current state of the resource.'
+    default_code = 'conflict'
+
+
+class UnprocessableEntity(APIException):
+    """422 — the request was well-formed but semantically invalid."""
+    status_code = 422
+    default_detail = 'Unable to process the request.'
+    default_code = 'unprocessable_entity'
 
 
 def _flatten_error(value):

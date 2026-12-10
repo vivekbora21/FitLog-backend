@@ -44,6 +44,9 @@ class GymSerializer(serializers.ModelSerializer):
         read_only_fields = ['slug']
 
     def get_members_count(self, obj):
+        annotated = getattr(obj, 'active_members_count', None)
+        if annotated is not None:
+            return annotated
         return obj.memberships.filter(status='ACTIVE').count()
 
     def create(self, validated_data):
@@ -84,10 +87,16 @@ class GymDirectorySerializer(serializers.ModelSerializer):
         ]
 
     def get_members_count(self, obj):
+        annotated = getattr(obj, 'active_members_count', None)
+        if annotated is not None:
+            return annotated
         return obj.memberships.filter(status='ACTIVE').count()
 
     def get_branches(self, obj):
-        return GymDirectoryBranchSerializer(obj.branches.filter(is_active=True), many=True).data
+        branches = getattr(obj, 'active_branches', None)
+        if branches is None:
+            branches = obj.branches.filter(is_active=True)
+        return GymDirectoryBranchSerializer(branches, many=True).data
 
 class GymOpeningHoursSerializer(serializers.ModelSerializer):
     class Meta:

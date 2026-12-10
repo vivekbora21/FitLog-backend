@@ -7,13 +7,15 @@ from rest_framework.decorators import action
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from .models import WeightEntry, BodyMeasurement, PersonalRecord, DailyLog, ProgressPhoto
 from .serializers import WeightEntrySerializer, BodyMeasurementSerializer, PersonalRecordSerializer, DailyLogSerializer, ProgressPhotoSerializer
 from memberships.models import TrainerClientAssignment
 
 def can_view_progress(requester, client_id, permission_field):
     return TrainerClientAssignment.objects.filter(
-        trainer_membership__user=requester, client_membership__user_id=client_id,
+        trainer_membership__user=requester, trainer_membership__status='ACTIVE',
+        client_membership__user_id=client_id, client_membership__status='ACTIVE',
         is_active=True, **{f'client_membership__{permission_field}': True}
     ).exists()
 
@@ -84,7 +86,7 @@ class BodyMeasurementViewSet(viewsets.ModelViewSet):
             if can_view_progress(user, client_id, 'share_body_measurements'):
                 target_user_id = client_id
             else:
-                return Response({'detail': 'Not authorized to view measurements.'}, status=status.HTTP_403_FORBIDDEN)
+                raise PermissionDenied('Not authorized to view measurements.')
         else:
             target_user_id = user.id
 
@@ -244,7 +246,7 @@ class BodyMeasurementViewSet(viewsets.ModelViewSet):
             if can_view_progress(user, client_id, 'share_body_measurements'):
                 target_user_id = client_id
             else:
-                return Response({'detail': 'Not authorized to view measurements.'}, status=status.HTTP_403_FORBIDDEN)
+                raise PermissionDenied('Not authorized to view measurements.')
         else:
             target_user_id = user.id
 
@@ -448,7 +450,7 @@ class PersonalRecordTrendView(APIView):
 
         exercise_id = request.query_params.get('exercise_id')
         if not exercise_id:
-            return Response({'detail': 'exercise_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('exercise_id is required.')
 
         client_id = request.query_params.get('client_id')
         user = request.user

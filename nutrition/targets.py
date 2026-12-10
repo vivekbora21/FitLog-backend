@@ -377,3 +377,129 @@ def targets_payload(user, values=None, adjustments=None):
         'warnings': target_warnings(user, values, recommended),
         'adjustments': adjustments or [],
     }
+
+
+def resolve_goal_mode(program, profile):
+    """Derives the active nutrition "mode" (CUT/BULK/RECOMP/MAINTAIN) and its
+    display label + target_type (MAX/MIN/TARGET) for the day view. An active
+    journey's mode is the most specific statement of intent and wins over the
+    coarser profile fitness_goal; absent either, defaults to CUT."""
+    mode = 'CUT'
+    if program and program.mode:
+        mode = program.mode
+    elif profile and profile.fitness_goal:
+        if profile.fitness_goal == 'FAT_LOSS':
+            mode = 'CUT'
+        elif profile.fitness_goal in ('HYPERTROPHY', 'STRENGTH'):
+            mode = 'BULK'
+        elif profile.fitness_goal in ('RECOMP',):
+            mode = 'RECOMP'
+        elif profile.fitness_goal in ('GENERAL_FITNESS', 'ENDURANCE'):
+            mode = 'MAINTAIN'
+
+    target_type = 'MAX' if mode == 'CUT' else ('MIN' if mode == 'BULK' else 'TARGET')
+    mode_label = dict(JourneyProgram.MODE_CHOICES).get(
+        mode, 'Cut Mode' if mode == 'CUT' else ('Bulk Mode' if mode == 'BULK' else mode.capitalize())
+    )
+    return mode, mode_label, target_type
+
+
+def build_macro_summary_and_breakdown(day, target):
+    """Backend calculations for the day view's macro summary (consumed vs.
+    target, remaining/excess, percentage of target) and macro breakdown
+    (calories + percentage-of-calories per macro)."""
+    consumed_calories = day.total_calories()
+    consumed_protein = day.total_protein()
+    consumed_carbs = day.total_carbs()
+    consumed_fat = day.total_fat()
+    consumed_water = day.water_consumed_ml
+
+    target_calories = target.daily_calories
+    target_protein = target.protein_g
+    target_carbs = target.carbs_g
+    target_fat = target.fat_g
+    target_water = target.water_ml
+
+    cal_pct = round((consumed_calories / max(1, target_calories)) * 100) if target_calories else 0
+    pro_pct = round((consumed_protein / max(1, target_protein)) * 100) if target_protein else 0
+    carbs_pct = round((consumed_carbs / max(1, target_carbs)) * 100) if target_carbs else 0
+    fat_pct = round((consumed_fat / max(1, target_fat)) * 100) if target_fat else 0
+    water_pct = round((consumed_water / max(1, target_water)) * 100) if target_water else 0
+
+    pro_kcal = round(consumed_protein * 4)
+    carbs_kcal = round(consumed_carbs * 4)
+    fat_kcal = round(consumed_fat * 9)
+    total_macro_kcal = max(1, pro_kcal + carbs_kcal + fat_kcal)
+
+    pro_dist_pct = round((pro_kcal / total_macro_kcal) * 100)
+    carbs_dist_pct = round((carbs_kcal / total_macro_kcal) * 100)
+    fat_dist_pct = max(0, 100 - pro_dist_pct - carbs_dist_pct)
+
+    # Reassuring non-punitive indicator:
+    calorie_budget_intact = consumed_calories <= target_calories
+
+    macro_summary = {
+        'calories': {
+            'consumed': consumed_calories,
+            'target': target_calories,
+            'remaining': max(0, target_calories - consumed_calories),
+            'excess': max(0, consumed_calories - target_calories),
+            'percentage': cal_pct,
+            'is_exceeded': consumed_calories > target_calories,
+        },
+        'protein': {
+            'consumed': consumed_protein,
+            'target': target_protein,
+            'remaining': max(0.0, round(target_protein - consumed_protein, 1)),
+            'excess': max(0.0, round(consumed_protein - target_protein, 1)),
+            'percentage': pro_pct,
+            'is_exceeded': consumed_protein > target_protein,
+            'calories': pro_kcal,
+            'pct_of_calories': pro_dist_pct,
+        },
+        'carbs': {
+            'consumed': consumed_carbs,
+            'target': target_carbs,
+            'remaining': max(0.0, round(target_carbs - consumed_carbs, 1)),
+            'excess': max(0.0, round(consumed_carbs - target_carbs, 1)),
+            'percentage': carbs_pct,
+            'is_exceeded': consumed_carbs > target_carbs,
+            'calories': carbs_kcal,
+            'pct_of_calories': carbs_dist_pct,
+        },
+        'fat': {
+            'consumed': consumed_fat,
+            'target': target_fat,
+            'remaining': max(0.0, round(target_fat - consumed_fat, 1)),
+            'excess': max(0.0, round(consumed_fat - target_fat, 1)),
+            'percentage': fat_pct,
+            'is_exceeded': consumed_fat > target_fat,
+            'calories': fat_kcal,
+            'pct_of_calories': fat_dist_pct,
+        },
+        'hydration': {
+            'consumed_ml': consumed_water,
+            'target_ml': target_water,
+            'consumed_l': round(consumed_water / 1000.0, 2),
+            'target_l': round(target_water / 1000.0, 2),
+            'remaining_ml': max(0, target_water - consumed_water),
+            'remaining_l': round(max(0, target_water - consumed_water) / 1000.0, 2),
+            'percentage': water_pct,
+        },
+        'calorie_budget_intact': calorie_budget_intact,
+    }
+
+    macro_breakdown = {
+        'total_calories': consumed_calories or total_macro_kcal,
+        'protein_g': consumed_protein,
+        'protein_pct': pro_dist_pct,
+        'protein_kcal': pro_kcal,
+        'carbs_g': consumed_carbs,
+        'carbs_pct': carbs_dist_pct,
+        'carbs_kcal': carbs_kcal,
+        'fat_g': consumed_fat,
+        'fat_pct': fat_dist_pct,
+        'fat_kcal': fat_kcal,
+    }
+
+    return macro_summary, macro_breakdown

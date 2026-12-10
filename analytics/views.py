@@ -3,13 +3,13 @@ from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import permissions, status
-from django.db import models
+from rest_framework.exceptions import ValidationError
 from workouts.models import WorkoutSession, AssignedWorkout, CardioEntry, JourneyProgram, ProgramDay
 from nutrition.defaults import DEFAULT_MACRO_TARGETS
 from nutrition.models import NutritionDay
 from nutrition.targets import TargetTimeline, weekly_cardio_target, weekly_calories_burned_target, weekly_workouts_target as resolve_weekly_workouts
 from progress.models import PersonalRecord, WeightEntry, BodyMeasurement, DailyLog
-from .pacing import calculate_journey_pacing, calculate_rolling_average
+from .pacing import calculate_journey_pacing, calculate_rolling_average, calculate_resilience_streak
 from .weekly_health import build_weekly_health
 from .weekly_review import build_weekly_review
 from workouts.plan_state import reconcile_plan
@@ -439,76 +439,9 @@ class DashboardStatsView(APIView):
             }
             curr_d += timedelta(days=1)
 
-        # Resilient streak calculation: counts active engagement days and preserves streaks across scheduled rest days
-        weight_date_strs = {w.date.strftime('%Y-%m-%d') for w in weights}
-        cardio_date_strs = {c.strftime('%Y-%m-%d') for c in CardioEntry.objects.filter(user=user, date__gte=ninety_days_ago, completed=True).values_list('date', flat=True)}
-        nutrition_logged_strs = {
-            d.strftime('%Y-%m-%d') for d in NutritionDay.objects.filter(
-                user=user, date__gte=ninety_days_ago, date__lte=today
-            ).filter(
-                models.Q(meals__isnull=False) | models.Q(water_consumed_ml__gt=0)
-            ).values_list('date', flat=True).distinct()
-        }
-
-        today_str = today.strftime('%Y-%m-%d')
-        def is_day_active(date_key):
-            if activity_dates.get(date_key):
-                return True
-            if date_key in cardio_date_strs or date_key in nutrition_logged_strs or date_key in weight_date_strs:
-                return True
-            dl = daily_logs_map.get(date_key)
-            if dl and (dl.steps or dl.sleep_hours or dl.day_status == 'COMPLETED'):
-                return True
-            return False
-
-        def is_day_rest(date_key):
-            c_info = calendar_days.get(date_key)
-            if c_info and c_info.get('status') == 'REST':
-                return True
-            dl = daily_logs_map.get(date_key)
-            if dl and (dl.day_status == 'REST' or (dl.recovery_notes and ('rest' in dl.recovery_notes.lower() or 'recovery' in dl.recovery_notes.lower()))):
-                return True
-            pd = program_days_map.get(date_key)
-            if pd:
-                r_name = (pd.routine.name if pd.routine else pd.label or '').lower()
-                if pd.status == 'REST' or pd.is_optional or 'rest' in r_name or 'recovery' in r_name:
-                    return True
-            return False
-
-        streak = 0
-        active_days_count = 0
-        consecutive_rest = 0
-
-        today_active = is_day_active(today_str)
-        today_rest = is_day_rest(today_str)
-        yesterday_str = (today - timedelta(days=1)).strftime('%Y-%m-%d')
-        yesterday_qualified = is_day_active(yesterday_str) or is_day_rest(yesterday_str)
-
-        if today_active:
-            check_date = today
-        elif today_rest and yesterday_qualified:
-            check_date = today
-        else:
-            check_date = today - timedelta(days=1)
-
-        while check_date >= ninety_days_ago:
-            k = check_date.strftime('%Y-%m-%d')
-            if is_day_active(k):
-                streak += 1
-                active_days_count += 1
-                consecutive_rest = 0
-            elif is_day_rest(k):
-                if consecutive_rest < 2:
-                    streak += 1
-                    consecutive_rest += 1
-                else:
-                    break
-            else:
-                break
-            check_date -= timedelta(days=1)
-
-        if active_days_count == 0:
-            streak = 0
+        streak = calculate_resilience_streak(
+            user, today, ninety_days_ago, activity_dates, weights, daily_logs_map, calendar_days, program_days_map
+        )
 
         account_age_days = (today - user.date_joined.date()).days
 
@@ -596,14 +529,14 @@ class CalendarDayStatusView(APIView):
         notes = request.data.get('notes', '')
 
         if not date_str:
-            return Response({'error': 'Date is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Date is required.')
         if new_status not in ('COMPLETED', 'REST', 'SKIPPED', 'CLEAR'):
-            return Response({'error': 'Invalid status. Choose COMPLETED, REST, SKIPPED, or CLEAR.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Invalid status. Choose COMPLETED, REST, SKIPPED, or CLEAR.')
 
         try:
             target_date = date.fromisoformat(date_str)
         except ValueError:
-            return Response({'error': 'Invalid date format (use YYYY-MM-DD).'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('Invalid date format (use YYYY-MM-DD).')
 
         dl, _ = DailyLog.objects.get_or_create(user=user, date=target_date)
         dl.day_status = new_status if new_status != 'CLEAR' else ''

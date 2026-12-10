@@ -9,7 +9,7 @@ class Routine(UUIDTimeStampedModel):
     description = models.TextField(blank=True, default='')
     gym = models.ForeignKey(
         'gyms.Gym',
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name='routines'
@@ -256,7 +256,9 @@ class AssignedWorkout(UUIDTimeStampedModel):
 
     gym = models.ForeignKey(
         'gyms.Gym',
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='assigned_workouts'
     )
     trainer = models.ForeignKey(
@@ -269,7 +271,7 @@ class AssignedWorkout(UUIDTimeStampedModel):
         on_delete=models.CASCADE,
         related_name='assigned_workouts_received'
     )
-    routine = models.ForeignKey(Routine, on_delete=models.CASCADE, related_name='assignments')
+    routine = models.ForeignKey(Routine, on_delete=models.SET_NULL, null=True, blank=True, related_name='assignments')
     scheduled_date = models.DateField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
     trainer_feedback = models.TextField(blank=True, default='')
@@ -279,7 +281,8 @@ class AssignedWorkout(UUIDTimeStampedModel):
         ordering = ['-scheduled_date']
 
     def __str__(self):
-        return f"Assigned: {self.routine.name} to {self.client.email} ({self.status})"
+        routine_name = self.routine.name if self.routine else '(deleted routine)'
+        return f"Assigned: {routine_name} to {self.client.email} ({self.status})"
 
 class WorkoutSession(UUIDTimeStampedModel):
     """

@@ -17,6 +17,38 @@ def _is_rest_day(day):
     return 'rest' in routine_name or 'recovery' in routine_name
 
 
+def resolve_current_day(program, days=None):
+    """The day_number `program.current_day` should point at: the earliest
+    day that is still UPCOMING (an unfinished day, as opposed to one that's
+    COMPLETED, MISSED, or a REST day), or one past the plan's duration if no
+    open day remains.
+
+    This is the single source of truth for "what day is current" — every
+    place that completes, uncompletes, or reconciles a program day re-derives
+    current_day from here instead of re-implementing its own notion of "next
+    day", so they can never silently disagree about where the user is.
+    """
+    days_iter = days if days is not None else program.days.all()
+    open_days = sorted((d for d in days_iter if d.status == 'UPCOMING'), key=lambda d: d.day_number)
+    return open_days[0].day_number if open_days else program.duration_days + 1
+
+
+def sync_current_day(program, days=None, extra_update_fields=None):
+    """Recomputes current_day (see resolve_current_day) and saves it — along
+    with any extra_update_fields the caller also changed on `program` — if
+    current_day actually changed. Returns True if a save happened."""
+    new_current_day = resolve_current_day(program, days=days)
+    changed = new_current_day != program.current_day
+    fields = list(extra_update_fields or [])
+    if changed:
+        program.current_day = new_current_day
+        fields.append('current_day')
+    if fields:
+        fields.append('updated_at')
+        program.save(update_fields=fields)
+    return changed
+
+
 @transaction.atomic
 def reconcile_plan(program: JourneyProgram, today: date | None = None):
     """Reconcile overdue plan days once, using the user's active local date.
@@ -58,8 +90,7 @@ def reconcile_plan(program: JourneyProgram, today: date | None = None):
     # Keep current_day in sync with the newly-reconciled statuses: it should
     # always point at the earliest day that is still open, so "today" lookups
     # and the calendar view don't stay stuck behind days just marked MISSED.
-    open_days = sorted((d for d in days if d.status == 'UPCOMING'), key=lambda d: d.day_number)
-    new_current_day = open_days[0].day_number if open_days else program.duration_days + 1
+    new_current_day = resolve_current_day(program, days=days)
     if new_current_day != program.current_day:
         program.current_day = new_current_day
         changed_program.append('current_day')

@@ -15,6 +15,9 @@ from django.db import transaction
 from django.db.models import ProtectedError
 from django.utils import timezone
 from .models import User, UserProfile, PasswordResetCode, Role
+from core.permissions import IsSuperAdmin
+from core.exceptions import Conflict
+from rest_framework.exceptions import NotFound, ValidationError
 from .serializers import (
     UserSerializer,
     RegisterSerializer,
@@ -86,7 +89,7 @@ class LogoutView(APIView):
     def post(self, request):
         refresh = request.data.get('refresh')
         if not refresh:
-            return Response({'detail': 'refresh token is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('refresh token is required.')
         try:
             RefreshToken(refresh).blacklist()
         except TokenError:
@@ -150,22 +153,21 @@ class PasswordResetConfirmView(APIView):
         email = str(request.data.get('email', '')).strip().lower()
         code = str(request.data.get('code', '')).strip()
         new_password = str(request.data.get('new_password', ''))
-        invalid = Response({'detail': 'That code is invalid or has expired. Request a new one.'},
-                           status=status.HTTP_400_BAD_REQUEST)
+        invalid_detail = 'That code is invalid or has expired. Request a new one.'
 
         user = User.objects.filter(email__iexact=email, is_active=True).first() if email else None
         reset = user.password_reset_codes.filter(used=False).first() if user else None
         if not reset or reset.expires_at < timezone.now() or reset.attempts >= PasswordResetCode.MAX_ATTEMPTS:
-            return invalid
+            raise ValidationError(invalid_detail)
         if not check_password(code, reset.code_hash):
             reset.attempts += 1
             reset.save(update_fields=['attempts', 'updated_at'])
-            return invalid
+            raise ValidationError(invalid_detail)
 
         try:
             password_validation.validate_password(new_password, user=user)
         except DjangoValidationError as err:
-            return Response({'new_password': list(err.messages)}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError({'new_password': list(err.messages)})
 
         user.set_password(new_password)
         user.save(update_fields=['password'])
@@ -211,20 +213,17 @@ class DeleteAccountView(APIView):
 
     def post(self, request):
         if not request.user.check_password(str(request.data.get('password', ''))):
-            return Response({'password': ['Password is incorrect.']}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError({'password': ['Password is incorrect.']})
         try:
             with transaction.atomic():
                 request.user.delete()
         except ProtectedError:
-            return Response(
-                {'detail': 'This account still owns data other members depend on. Contact support to delete it.'},
-                status=status.HTTP_409_CONFLICT,
-            )
+            raise Conflict('This account still owns data other members depend on. Contact support to delete it.')
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class AdminUserListView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
 
     def get(self, request):
         users_qs = User.objects.all().prefetch_related('memberships__gym', 'role').order_by('-date_joined')
@@ -264,18 +263,13 @@ class AdminUserListView(APIView):
 
 
 class AdminUserDetailView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
 
     def get(self, request, pk):
         try:
             target_user = User.objects.select_related('role').prefetch_related('memberships__gym').get(pk=pk)
         except (User.DoesNotExist, ValueError):
-            return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        is_super_admin = bool(
-            request.user.is_superuser or
-            (hasattr(request.user, 'role') and request.user.role and request.user.role.name == Role.SUPER_ADMIN)
-        )
+            raise NotFound('User not found')
 
         memberships_qs = target_user.memberships.all().select_related('gym')
         primary_membership = memberships_qs.filter(status='ACTIVE').first() or memberships_qs.first()
@@ -491,7 +485,7 @@ class AdminUserDetailView(APIView):
                 'timestamp': t.created_at.strftime('%b %d, %Y, %I:%M %p'),
                 'event': 'API / Client Authentication Token',
                 'device': 'Web Session' if 'token' in str(t.id) else 'FitLog Client',
-                'ipAddress': (request.META.get('REMOTE_ADDR') or '127.0.0.1') if is_super_admin else '***.***.***.***',
+                'ipAddress': request.META.get('REMOTE_ADDR') or '127.0.0.1',
                 'location': 'Client Network',
                 'status': 'Active Session' if is_valid else 'Expired / Logged Out',
                 'isValid': is_valid,
@@ -503,7 +497,7 @@ class AdminUserDetailView(APIView):
                 'timestamp': date_joined_time,
                 'event': 'Initial Account Sign-up Session',
                 'device': 'FitLog Web Application',
-                'ipAddress': '127.0.0.1' if is_super_admin else '***.***.***.***',
+                'ipAddress': '127.0.0.1',
                 'location': 'Client Network',
                 'status': 'Completed',
                 'isValid': False,
@@ -541,7 +535,7 @@ class AdminUserDetailView(APIView):
             billing_cycle = 'Monthly'
             renewal_date = 'Nov 20, 2026'
 
-        if is_super_admin and is_premium:
+        if is_premium:
             invoices = [
                 {
                     'id': f'INV-{target_user.id}-01',
@@ -577,7 +571,7 @@ class AdminUserDetailView(APIView):
                 'adminEmail': al.actor.email if al.actor else 'admin@fitlog.app',
                 'action': al.get_action_display() if hasattr(al, 'get_action_display') else al.action,
                 'details': msg,
-                'ipAddress': (al.ip_address or '127.0.0.1') if is_super_admin else '***.***.***.***',
+                'ipAddress': al.ip_address or '127.0.0.1',
             })
 
         if not audit_history:
@@ -589,7 +583,7 @@ class AdminUserDetailView(APIView):
                     'adminEmail': 'system@fitlog.app',
                     'action': 'User Account Created',
                     'details': f'Account established for {target_user.email} with status Active',
-                    'ipAddress': '127.0.0.1' if is_super_admin else '***.***.***.***',
+                    'ipAddress': '127.0.0.1',
                 }
             ]
 
@@ -607,7 +601,7 @@ class AdminUserDetailView(APIView):
             'createdAtTime': date_joined_time,
             'lastActive': last_active,
             'avatarUrl': target_user.avatar_url or '',
-            'isAuthorizedPlatformAdmin': is_super_admin,
+            'isAuthorizedPlatformAdmin': True,
             'profileMetrics': {
                 'hasProfile': has_profile,
                 'dateOfBirth': profile_obj.date_of_birth.strftime('%b %d, %Y') if (profile_obj and profile_obj.date_of_birth) else None,
@@ -632,7 +626,7 @@ class AdminUserDetailView(APIView):
                 'status': 'Active' if is_premium else 'Inactive',
                 'nextRenewal': renewal_date,
                 'billingCycle': billing_cycle,
-                'paymentMethod': 'Visa ending in 4242' if (is_super_admin and is_premium) else (None if not is_premium else '•••• •••• •••• [Restricted]'),
+                'paymentMethod': 'Visa ending in 4242' if is_premium else None,
                 'invoices': invoices,
             },
             'memberships': memberships_data,
@@ -642,7 +636,7 @@ class AdminUserDetailView(APIView):
                 'passwordUpdated': (profile_obj.updated_at.strftime('%b %d, %Y, %I:%M %p') if (profile_obj and profile_obj.updated_at) else date_joined_time),
                 'activeSessions': max(1, active_sessions_count),
                 'signInLogs': sign_in_history,
-                'restrictedNotice': None if is_super_admin else 'Detailed IP and session logs are restricted to authorized platform administrators.',
+                'restrictedNotice': None,
             },
             'auditHistory': audit_history,
         }
@@ -653,7 +647,7 @@ class AdminUserDetailView(APIView):
         try:
             target_user = User.objects.get(pk=pk)
         except (User.DoesNotExist, ValueError):
-            return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+            raise NotFound('User not found')
 
         from core.models import AuditLog
         from memberships.models import GymMembership
@@ -749,8 +743,9 @@ class AdminUserDetailView(APIView):
         if role_label:
             label_to_code = {'Member': Role.USER, 'Trainer': Role.TRAINER, 'Gym Owner': Role.GYM_OWNER}
             new_role_code = label_to_code.get(role_label)
-            is_requester_super_admin = bool(request.user.is_authenticated and request.user.is_super_admin)
-            if new_role_code and is_requester_super_admin:
+            # Requester is guaranteed to be a super admin by this view's
+            # permission_classes (IsSuperAdmin), so no extra check is needed here.
+            if new_role_code:
                 previous_role = target_user.role.name if target_user.role else Role.USER
                 if new_role_code != previous_role:
                     target_user.role, _ = Role.objects.get_or_create(name=new_role_code)

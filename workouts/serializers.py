@@ -6,6 +6,7 @@ from django.utils import timezone
 from .progression import progression_for, WORKING_SET_TYPES
 from .calories import profile_calorie_inputs
 from .models import Routine, RoutineExercise, AssignedWorkout, WorkoutSession, WorkoutExercise, WorkoutSet, ProgramDay, CardioEntry, JourneyProgram, ProgramDayExerciseSwap
+from .plan_state import resolve_current_day
 from exercises.models import Exercise
 from exercises.serializers import ExerciseSerializer
 from gyms.models import Gym
@@ -310,13 +311,9 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
                 program_day.status = 'COMPLETED'
                 program_day.completed_session = session
                 program_day.save(update_fields=['status', 'completed_session', 'updated_at'])
-                next_day = program.days.filter(
-                    day_number__gt=program_day.day_number
-                ).exclude(status='COMPLETED').order_by('day_number').first()
-                if next_day:
-                    program.current_day = next_day.day_number
-                else:
-                    program.active = False
+                new_current_day = resolve_current_day(program)
+                program.current_day = new_current_day
+                program.active = new_current_day <= program.duration_days
                 program.save(update_fields=['current_day', 'active', 'updated_at'])
 
         AuditLog.objects.create(

@@ -186,7 +186,7 @@ configured_cors_origins = env_list('CORS_ALLOWED_ORIGINS', '')
 CORS_ALLOWED_ORIGINS = list(dict.fromkeys([*configured_cors_origins, *([FRONTEND_URL] if FRONTEND_URL else [])]))
 CORS_ALLOW_ALL_ORIGINS = env_bool('CORS_ALLOW_ALL_ORIGINS', DEBUG)
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_HEADERS = (*default_headers, 'x-api-version')
+CORS_ALLOW_HEADERS = (*default_headers, 'x-api-version', 'x-timezone')
 
 if not DEBUG and not CORS_ALLOW_ALL_ORIGINS and not CORS_ALLOWED_ORIGINS:
     raise ImproperlyConfigured(

@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone as dt_timezone
 from unittest.mock import patch
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework import status
 from users.models import User, UserProfile
@@ -186,3 +186,46 @@ class FitLogCoreTests(TestCase):
         data = response.data.get('results', response.data)
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]['user']['email'], self.user.email)
+
+
+@override_settings(CORS_ALLOW_ALL_ORIGINS=True)
+class CorsAllowHeadersRegressionTests(TestCase):
+    """BUG-CORS-01: CORS_ALLOW_HEADERS was missing 'x-timezone', which every
+    frontend request sends (see frontend/src/lib/api.ts). The browser's CORS
+    preflight then failed for *every* cross-origin API call, silently
+    breaking login and signup whenever the frontend and backend run on
+    different origins (e.g. local dev, or a split Render deployment).
+
+    This pins the preflight response itself, not just the settings value, so
+    it fails the same way a real browser would if the header is ever dropped
+    from the allow-list again.
+    """
+
+    def _preflight(self, requested_headers):
+        return self.client.options(
+            '/api/auth/login/',
+            HTTP_ORIGIN='http://localhost:3000',
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS=requested_headers,
+        )
+
+    def test_preflight_allows_x_timezone_header(self):
+        response = self._preflight('content-type, x-timezone')
+        self.assertEqual(response.status_code, 200)
+        allowed = response.get('Access-Control-Allow-Headers', '')
+        allowed_lower = [h.strip().lower() for h in allowed.split(',')]
+        self.assertIn(
+            'x-timezone', allowed_lower,
+            f"'x-timezone' missing from Access-Control-Allow-Headers ({allowed!r}); "
+            "the frontend sends this on every request (lib/api.ts) — without it, "
+            "every cross-origin login/signup/API call fails CORS preflight."
+        )
+
+    def test_preflight_still_allows_default_headers(self):
+        # Guards against a future fix that adds x-timezone by replacing
+        # CORS_ALLOW_HEADERS outright instead of extending it.
+        response = self._preflight('content-type, authorization, x-timezone')
+        self.assertEqual(response.status_code, 200)
+        allowed_lower = [h.strip().lower() for h in response.get('Access-Control-Allow-Headers', '').split(',')]
+        self.assertIn('authorization', allowed_lower)
+        self.assertIn('content-type', allowed_lower)

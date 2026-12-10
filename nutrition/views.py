@@ -4,11 +4,14 @@ from django.db.models import F
 from django.utils import timezone
 from rest_framework import viewsets, permissions, status
 from rest_framework.views import APIView
-from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError, NotFound
 from rest_framework.response import Response
 from .models import MacroTarget, NutritionDay, MealEntry
 from .serializers import MacroTargetSerializer, NutritionDaySerializer, MealEntrySerializer, FoodSerializer, foods_visible_to
-from .targets import calculate_recommended_targets, get_or_create_macro_target, resolve_target_update, targets_payload, exercise_calories_today, TargetTimeline
+from .targets import (
+    calculate_recommended_targets, get_or_create_macro_target, resolve_target_update, targets_payload,
+    exercise_calories_today, TargetTimeline, resolve_goal_mode, build_macro_summary_and_breakdown,
+)
 from .indian_meals import meal_plan_options, TEMPLATES
 from workouts.models import JourneyProgram
 
@@ -50,7 +53,7 @@ class NutritionDayView(APIView):
             try:
                 target_date = parse_bounded_log_date(date_str)
             except InvalidLogDate as err:
-                return Response({'detail': str(err)}, status=status.HTTP_400_BAD_REQUEST)
+                raise DRFValidationError(str(err))
 
         day, _ = NutritionDay.objects.get_or_create(user=request.user, date=target_date)
         target = TargetTimeline(request.user).on(target_date)
@@ -62,119 +65,9 @@ class NutritionDayView(APIView):
         program = JourneyProgram.objects.filter(user=request.user, active=True).first()
         profile = getattr(request.user, 'profile', None)
 
-        mode = 'CUT'
-        if program and program.mode:
-            mode = program.mode
-        elif profile and profile.fitness_goal:
-            if profile.fitness_goal == 'FAT_LOSS':
-                mode = 'CUT'
-            elif profile.fitness_goal in ('HYPERTROPHY', 'STRENGTH'):
-                mode = 'BULK'
-            elif profile.fitness_goal in ('RECOMP',):
-                mode = 'RECOMP'
-            elif profile.fitness_goal in ('GENERAL_FITNESS', 'ENDURANCE'):
-                mode = 'MAINTAIN'
-
-        target_type = 'MAX' if mode == 'CUT' else ('MIN' if mode == 'BULK' else 'TARGET')
-        mode_label = dict(JourneyProgram.MODE_CHOICES).get(
-            mode, 'Cut Mode' if mode == 'CUT' else ('Bulk Mode' if mode == 'BULK' else mode.capitalize())
-        )
-
-        # Backend calculations for macro summary & breakdown
-        consumed_calories = day.total_calories()
-        consumed_protein = day.total_protein()
-        consumed_carbs = day.total_carbs()
-        consumed_fat = day.total_fat()
-        consumed_water = day.water_consumed_ml
-
-        target_calories = target.daily_calories
-        target_protein = target.protein_g
-        target_carbs = target.carbs_g
-        target_fat = target.fat_g
-        target_water = target.water_ml
-
-        cal_pct = round((consumed_calories / max(1, target_calories)) * 100) if target_calories else 0
-        pro_pct = round((consumed_protein / max(1, target_protein)) * 100) if target_protein else 0
-        carbs_pct = round((consumed_carbs / max(1, target_carbs)) * 100) if target_carbs else 0
-        fat_pct = round((consumed_fat / max(1, target_fat)) * 100) if target_fat else 0
-        water_pct = round((consumed_water / max(1, target_water)) * 100) if target_water else 0
-
-        pro_kcal = round(consumed_protein * 4)
-        carbs_kcal = round(consumed_carbs * 4)
-        fat_kcal = round(consumed_fat * 9)
-        total_macro_kcal = max(1, pro_kcal + carbs_kcal + fat_kcal)
-
-        pro_dist_pct = round((pro_kcal / total_macro_kcal) * 100)
-        carbs_dist_pct = round((carbs_kcal / total_macro_kcal) * 100)
-        fat_dist_pct = max(0, 100 - pro_dist_pct - carbs_dist_pct)
-
-        # Reassuring non-punitive indicator:
-        calorie_budget_intact = consumed_calories <= target_calories
+        mode, mode_label, target_type = resolve_goal_mode(program, profile)
+        macro_summary, macro_breakdown = build_macro_summary_and_breakdown(day, target)
         rec_targets = calculate_recommended_targets(request.user, target_date)
-
-        macro_summary = {
-            'calories': {
-                'consumed': consumed_calories,
-                'target': target_calories,
-                'remaining': max(0, target_calories - consumed_calories),
-                'excess': max(0, consumed_calories - target_calories),
-                'percentage': cal_pct,
-                'is_exceeded': consumed_calories > target_calories,
-            },
-            'protein': {
-                'consumed': consumed_protein,
-                'target': target_protein,
-                'remaining': max(0.0, round(target_protein - consumed_protein, 1)),
-                'excess': max(0.0, round(consumed_protein - target_protein, 1)),
-                'percentage': pro_pct,
-                'is_exceeded': consumed_protein > target_protein,
-                'calories': pro_kcal,
-                'pct_of_calories': pro_dist_pct,
-            },
-            'carbs': {
-                'consumed': consumed_carbs,
-                'target': target_carbs,
-                'remaining': max(0.0, round(target_carbs - consumed_carbs, 1)),
-                'excess': max(0.0, round(consumed_carbs - target_carbs, 1)),
-                'percentage': carbs_pct,
-                'is_exceeded': consumed_carbs > target_carbs,
-                'calories': carbs_kcal,
-                'pct_of_calories': carbs_dist_pct,
-            },
-            'fat': {
-                'consumed': consumed_fat,
-                'target': target_fat,
-                'remaining': max(0.0, round(target_fat - consumed_fat, 1)),
-                'excess': max(0.0, round(consumed_fat - target_fat, 1)),
-                'percentage': fat_pct,
-                'is_exceeded': consumed_fat > target_fat,
-                'calories': fat_kcal,
-                'pct_of_calories': fat_dist_pct,
-            },
-            'hydration': {
-                'consumed_ml': consumed_water,
-                'target_ml': target_water,
-                'consumed_l': round(consumed_water / 1000.0, 2),
-                'target_l': round(target_water / 1000.0, 2),
-                'remaining_ml': max(0, target_water - consumed_water),
-                'remaining_l': round(max(0, target_water - consumed_water) / 1000.0, 2),
-                'percentage': water_pct,
-            },
-            'calorie_budget_intact': calorie_budget_intact,
-        }
-
-        macro_breakdown = {
-            'total_calories': consumed_calories or total_macro_kcal,
-            'protein_g': consumed_protein,
-            'protein_pct': pro_dist_pct,
-            'protein_kcal': pro_kcal,
-            'carbs_g': consumed_carbs,
-            'carbs_pct': carbs_dist_pct,
-            'carbs_kcal': carbs_kcal,
-            'fat_g': consumed_fat,
-            'fat_pct': fat_dist_pct,
-            'fat_kcal': fat_kcal,
-        }
 
         return Response({
             'day': NutritionDaySerializer(day).data,
@@ -201,7 +94,7 @@ class NutritionDayView(APIView):
             try:
                 target_date = parse_bounded_log_date(date_str)
             except InvalidLogDate as err:
-                return Response({'detail': str(err)}, status=status.HTTP_400_BAD_REQUEST)
+                raise DRFValidationError(str(err))
         day, _ = NutritionDay.objects.get_or_create(user=request.user, date=target_date)
 
         water = request.data.get('water_consumed_ml')
@@ -448,17 +341,14 @@ class RepeatYesterdayView(APIView):
             try:
                 target_date = parse_bounded_log_date(target_date_str)
             except InvalidLogDate as err:
-                return Response({'detail': str(err)}, status=status.HTTP_400_BAD_REQUEST)
+                raise DRFValidationError(str(err))
         else:
             target_date = timezone.localdate()
 
         yesterday = target_date - timedelta(days=1)
         yesterday_day = NutritionDay.objects.filter(user=request.user, date=yesterday).first()
         if not yesterday_day:
-            return Response(
-                {'detail': f'No nutrition log found for yesterday ({yesterday}).'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            raise NotFound(f'No nutrition log found for yesterday ({yesterday}).')
 
         qs = yesterday_day.meals.all()
         if meal_type:
@@ -467,10 +357,7 @@ class RepeatYesterdayView(APIView):
         meals_to_copy = list(qs)
         if not meals_to_copy:
             meal_label = dict(MealEntry.MEAL_TYPES).get(meal_type, meal_type) if meal_type else 'meals'
-            return Response(
-                {'detail': f'No {meal_label.lower()} entries logged yesterday ({yesterday}) to repeat.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            raise DRFValidationError(f'No {meal_label.lower()} entries logged yesterday ({yesterday}) to repeat.')
 
         today_day, _ = NutritionDay.objects.get_or_create(user=request.user, date=target_date)
         new_entries = []
@@ -522,7 +409,7 @@ class NutritionHistoryView(APIView):
             range_start = date.fromisoformat(date_from) if date_from else today - timedelta(days=days - 1)
             range_end = date.fromisoformat(date_to) if date_to else today
         except ValueError:
-            return Response({'detail': 'date_from and date_to must use YYYY-MM-DD.'}, status=400)
+            raise DRFValidationError('date_from and date_to must use YYYY-MM-DD.')
         start_date = min(range_start, range_end)
         today = min(max(range_end, start_date), timezone.localdate())
 

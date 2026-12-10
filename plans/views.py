@@ -3,6 +3,8 @@ from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
+from rest_framework.exceptions import ValidationError
+from core.exceptions import UnprocessableEntity
 from django.utils import timezone
 from django.db import transaction
 from workouts.models import JourneyProgram, ProgramDay, Routine
@@ -136,10 +138,10 @@ class PlanViewSet(viewsets.ViewSet):
 
         blueprint = self._resolve_blueprint(data)
         if not blueprint:
-            return Response({'detail': 'No matching blueprint found.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('No matching blueprint found.')
 
         if data.get('split_slug') and not self._resolve_training_split(data):
-            return Response({'detail': 'No matching training split found.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('No matching training split found.')
 
         split_error = self._check_split_approval(data)
         if split_error:
@@ -148,7 +150,7 @@ class PlanViewSet(viewsets.ViewSet):
         try:
             roadmap = self._generate_roadmap(blueprint, data, self._resolve_training_split(data))
         except ValueError as exc:
-            return Response({'detail': str(exc), 'code': 'INVALID_EXERCISE_REFERENCE'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+            raise UnprocessableEntity({'message': str(exc), 'code': 'INVALID_EXERCISE_REFERENCE'})
         return Response(roadmap)
 
     @action(detail=False, methods=['post'], url_path='recommended-goal-weight', permission_classes=[permissions.AllowAny])
@@ -182,7 +184,7 @@ class PlanViewSet(viewsets.ViewSet):
         equipment_level = data.get('equipment_level') or DEFAULT_EQUIPMENT_LEVEL
         blueprint = Blueprint.objects.filter(mode=mode, is_active=True).order_by('display_order', 'name').first()
         if not blueprint:
-            return Response({'detail': 'No matching blueprint found.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('No matching blueprint found.')
 
         options = []
         for days_per_week, slugs in DAYS_TO_SPLIT_SLUGS.items():
@@ -246,10 +248,10 @@ class PlanViewSet(viewsets.ViewSet):
 
         blueprint = self._resolve_blueprint(data)
         if not blueprint:
-            return Response({'detail': 'No matching blueprint found.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('No matching blueprint found.')
 
         if data.get('split_slug') and not self._resolve_training_split(data):
-            return Response({'detail': 'No matching training split found.'}, status=status.HTTP_400_BAD_REQUEST)
+            raise ValidationError('No matching training split found.')
 
         split_error = self._check_split_approval(data)
         if split_error:
@@ -259,7 +261,7 @@ class PlanViewSet(viewsets.ViewSet):
         try:
             roadmap = self._generate_roadmap(blueprint, data, training_split)
         except ValueError as exc:
-            return Response({'can_start': False, 'code': 'INVALID_EXERCISE_REFERENCE', 'detail': str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+            raise UnprocessableEntity({'message': str(exc), 'code': 'INVALID_EXERCISE_REFERENCE', 'can_start': False})
         engine_meta = roadmap['engine']
 
         # Spec v1.6 section 5 (closing line): "every block rule returns

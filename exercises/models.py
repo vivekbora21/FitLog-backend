@@ -24,7 +24,7 @@ class Exercise(UUIDTimeStampedModel):
     slug = models.SlugField(max_length=150)
     gym = models.ForeignKey(
         'gyms.Gym',
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
         null=True,
         blank=True,
         related_name='custom_exercises'

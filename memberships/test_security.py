@@ -182,3 +182,49 @@ class InvitationConcurrencyRegressionTests(TransactionTestCase):
             responses = list(executor.map(lambda _: accept_authenticated(), range(2)))
         self.assertEqual(sorted(response.status_code for response in responses), [200, 400])
         self.assertEqual(GymMembership.objects.filter(user=first, gym=gym).count(), 1)
+
+
+class SuspendedMembershipAccessRegressionTests(TestCase):
+    """A suspended trainer or client must immediately lose coach-access to
+    the other side's workouts/progress — suspend() must deactivate the
+    TrainerClientAssignment, and the data endpoints must check membership
+    status, not just TrainerClientAssignment.is_active."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(email='owner-susp@example.com', username='owner-susp', password='pw')
+        self.trainer = User.objects.create_user(email='trainer-susp@example.com', username='trainer-susp', password='pw')
+        self.client_user = User.objects.create_user(email='client-susp@example.com', username='client-susp', password='pw')
+        self.gym = Gym.objects.create(name='Suspend Gym', slug='suspend-gym')
+        GymMembership.objects.create(user=self.owner, gym=self.gym, role='OWNER', status='ACTIVE')
+        self.trainer_membership = GymMembership.objects.create(user=self.trainer, gym=self.gym, role='TRAINER', status='ACTIVE')
+        self.client_membership = GymMembership.objects.create(user=self.client_user, gym=self.gym, role='MEMBER', status='ACTIVE')
+        self.assignment = TrainerClientAssignment.objects.create(
+            trainer_membership=self.trainer_membership, client_membership=self.client_membership, is_active=True,
+        )
+
+    def api_client(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def test_suspending_trainer_deactivates_assignment_and_revokes_data_access(self):
+        workouts_url = f'/api/workouts/sessions/?client_id={self.client_user.id}'
+        progress_url = f'/api/progress/weight/?client_id={self.client_user.id}'
+        self.assertEqual(self.api_client(self.trainer).get(workouts_url).data['count'], 0)
+        self.assertEqual(self.api_client(self.trainer).get(progress_url).data['count'], 0)
+
+        response = self.api_client(self.owner).post(f'/api/memberships/{self.trainer_membership.id}/suspend/')
+        self.assertEqual(response.status_code, 200)
+        self.assignment.refresh_from_db()
+        self.assertFalse(self.assignment.is_active)
+
+    def test_suspending_client_revokes_trainer_data_access(self):
+        response = self.api_client(self.owner).post(f'/api/memberships/{self.client_membership.id}/suspend/')
+        self.assertEqual(response.status_code, 200)
+        self.assignment.refresh_from_db()
+        self.assertFalse(self.assignment.is_active)
+
+        workouts_url = f'/api/workouts/sessions/?client_id={self.client_user.id}'
+        progress_url = f'/api/progress/weight/?client_id={self.client_user.id}'
+        self.assertEqual(self.api_client(self.trainer).get(workouts_url).data['count'], 0)
+        self.assertEqual(self.api_client(self.trainer).get(progress_url).data['count'], 0)
