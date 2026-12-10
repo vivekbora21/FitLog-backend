@@ -1,5 +1,7 @@
 from datetime import date, datetime, timezone as dt_timezone
+from io import StringIO
 from unittest.mock import patch
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework import status
@@ -229,3 +231,45 @@ class CorsAllowHeadersRegressionTests(TestCase):
         allowed_lower = [h.strip().lower() for h in response.get('Access-Control-Allow-Headers', '').split(',')]
         self.assertIn('authorization', allowed_lower)
         self.assertIn('content-type', allowed_lower)
+
+
+class SeedExercisesIdempotencyTests(TestCase):
+    """Regression guard: Postgres treats NULL != NULL inside UniqueConstraint(gym, slug),
+    so duplicate global rows or custom rows with gym=None can share a catalog slug."""
+
+    def test_seed_exercises_handles_duplicate_slug_with_null_gym(self):
+        chest, _ = MuscleGroup.objects.get_or_create(slug='chest', defaults={'name': 'Chest'})
+        barbell, _ = EquipmentType.objects.get_or_create(slug='barbell', defaults={'name': 'Barbell'})
+        custom_user = User.objects.create_user(
+            email='custom-seed@example.com',
+            username='customseed',
+            password='testpassword123',
+        )
+        Exercise.objects.create(
+            name='Barbell Bench Press (Legacy Duplicate)',
+            slug='barbell-bench-press',
+            gym=None,
+            created_by=None,
+            primary_muscle=chest,
+            equipment=barbell,
+        )
+        custom_ex = Exercise.objects.create(
+            name='My Custom Bench',
+            slug='barbell-bench-press',
+            gym=None,
+            created_by=custom_user,
+            primary_muscle=chest,
+            equipment=barbell,
+        )
+
+        call_command('seed_exercises', stdout=StringIO())
+
+        custom_ex.refresh_from_db()
+        self.assertEqual(custom_ex.name, 'My Custom Bench')
+        global_rows = Exercise.objects.filter(
+            slug='barbell-bench-press',
+            gym__isnull=True,
+            created_by__isnull=True,
+        )
+        self.assertEqual(global_rows.count(), 1)
+        self.assertEqual(global_rows.first().name, 'Barbell Bench Press')

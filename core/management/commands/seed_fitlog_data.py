@@ -125,17 +125,36 @@ class Command(BaseCommand):
             ("Stairmaster", "stairmaster", "cardio", "cardio-equipment", "Continuous stair climbing for low-impact conditioning and glute endurance.")
         ]
 
-        for name, slug, m_slug, eq_slug, instr in raw_exercises:
-            Exercise.objects.get_or_create(
+        def resolve_or_create_global_exercise(name, slug, m_slug, eq_slug, instr):
+            existing = Exercise.objects.filter(
                 slug=slug,
-                defaults={
-                    'name': name,
-                    'primary_muscle': muscles[m_slug],
-                    'equipment': equipments[eq_slug],
-                    'instructions': instr,
-                    'gym': None  # Global standard
-                }
+                gym__isnull=True,
+                created_by__isnull=True,
+            ).order_by('created_at', 'id').first()
+            if existing is not None:
+                return existing
+            return Exercise.objects.create(
+                slug=slug,
+                name=name,
+                primary_muscle=muscles[m_slug],
+                equipment=equipments[eq_slug],
+                instructions=instr,
+                gym=None,
+                created_by=None,
             )
+
+        def get_global_exercise(slug):
+            return (
+                Exercise.objects.filter(
+                    slug=slug,
+                    gym__isnull=True,
+                    created_by__isnull=True,
+                ).order_by('created_at', 'id').first()
+                or Exercise.objects.filter(slug=slug).order_by('created_at', 'id').first()
+            )
+
+        for name, slug, m_slug, eq_slug, instr in raw_exercises:
+            resolve_or_create_global_exercise(name, slug, m_slug, eq_slug, instr)
 
         self.stdout.write(f"Created/Verified {len(raw_exercises)} standard global exercises.")
 
@@ -261,10 +280,10 @@ class Command(BaseCommand):
                 'last_modified_by': trainer_user
             }
         )
-        bench_ex = Exercise.objects.get(slug="barbell-bench-press")
-        incline_ex = Exercise.objects.get(slug="incline-dumbbell-press")
-        lat_raise_ex = Exercise.objects.get(slug="dumbbell-lateral-raise")
-        tricep_ex = Exercise.objects.get(slug="tricep-rope-pushdown")
+        bench_ex = get_global_exercise("barbell-bench-press")
+        incline_ex = get_global_exercise("incline-dumbbell-press")
+        lat_raise_ex = get_global_exercise("dumbbell-lateral-raise")
+        tricep_ex = get_global_exercise("tricep-rope-pushdown")
 
         RoutineExercise.objects.get_or_create(routine=routine_push, exercise=bench_ex, defaults={'order': 1, 'target_sets': 4, 'target_reps': '6-8', 'rest_seconds': 120})
         RoutineExercise.objects.get_or_create(routine=routine_push, exercise=incline_ex, defaults={'order': 2, 'target_sets': 3, 'target_reps': '8-10', 'rest_seconds': 90})
@@ -281,10 +300,10 @@ class Command(BaseCommand):
                 'last_modified_by': trainer_user
             }
         )
-        deadlift_ex = Exercise.objects.get(slug="barbell-deadlift")
-        pullup_ex = Exercise.objects.get(slug="pull-ups")
-        cable_row_ex = Exercise.objects.get(slug="seated-cable-row")
-        bicep_ex = Exercise.objects.get(slug="barbell-bicep-curl")
+        deadlift_ex = get_global_exercise("barbell-deadlift")
+        pullup_ex = get_global_exercise("pull-ups")
+        cable_row_ex = get_global_exercise("seated-cable-row")
+        bicep_ex = get_global_exercise("barbell-bicep-curl")
 
         RoutineExercise.objects.get_or_create(routine=routine_pull, exercise=deadlift_ex, defaults={'order': 1, 'target_sets': 3, 'target_reps': '5', 'rest_seconds': 180})
         RoutineExercise.objects.get_or_create(routine=routine_pull, exercise=pullup_ex, defaults={'order': 2, 'target_sets': 3, 'target_reps': '8-10', 'rest_seconds': 90})
@@ -295,8 +314,8 @@ class Command(BaseCommand):
         # The same weekly structure is expanded to program days below, rather
         # than manufacturing a separate static UI dataset.
         routine_legs, _ = Routine.objects.get_or_create(name='60-Day Journey - Legs', user=member_user, defaults={'description': 'Day 3: heavy legs, hamstrings, calves and core.', 'created_by': trainer_user, 'last_modified_by': trainer_user})
-        squat_ex = Exercise.objects.get(slug="barbell-back-squat")
-        rdl_ex = Exercise.objects.get(slug="romanian-deadlift")
+        squat_ex = get_global_exercise("barbell-back-squat")
+        rdl_ex = get_global_exercise("romanian-deadlift")
         RoutineExercise.objects.get_or_create(routine=routine_legs, exercise=squat_ex, defaults={'order': 1, 'target_sets': 3, 'target_reps': '4-6', 'rest_seconds': 150, 'target_rpe': 8.5, 'suggested_weight_kg': 140, 'focus': 'Quads anchor', 'notes': 'Full depth and knee tracking.'})
         RoutineExercise.objects.get_or_create(routine=routine_legs, exercise=rdl_ex, defaults={'order': 2, 'target_sets': 3, 'target_reps': '8-10', 'rest_seconds': 90, 'target_rpe': 8, 'focus': 'Hamstrings', 'notes': 'Push hips back; control the eccentric.'})
         routine_shoulders, _ = Routine.objects.get_or_create(name='60-Day Journey - Shoulders & Arms', user=member_user, defaults={'description': 'Day 4: shoulder anchor, arms and core.', 'created_by': trainer_user, 'last_modified_by': trainer_user})

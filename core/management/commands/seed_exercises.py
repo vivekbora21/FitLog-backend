@@ -1641,21 +1641,36 @@ class Command(BaseCommand):
         skipped_count = 0
         for name, slug, muscle_slug, equip_slug, instructions in EXERCISES:
             met_value = estimate_met(slug, muscle_slug, equip_slug)
-            _, created = Exercise.objects.update_or_create(
+            fields = {
+                "name": name,
+                "primary_muscle": muscles[muscle_slug],
+                "equipment": equipments[equip_slug],
+                "instructions": instructions,
+                "met_value": met_value,
+            }
+            # Postgres UniqueConstraint(fields=['gym', 'slug']) treats NULL != NULL,
+            # so legacy duplicate global rows or custom rows (created_by != None)
+            # with the same slug & gym=None can coexist and make update_or_create
+            # raise MultipleObjectsReturned. Update the canonical global row safely.
+            existing = Exercise.objects.filter(
                 slug=slug,
-                gym=None,  # Global catalog
-                defaults={
-                    "name": name,
-                    "primary_muscle": muscles[muscle_slug],
-                    "equipment": equipments[equip_slug],
-                    "instructions": instructions,
-                    "met_value": met_value,
-                },
-            )
-            if created:
-                created_count += 1
-            else:
+                gym__isnull=True,
+                created_by__isnull=True,
+            ).order_by("created_at", "id")
+            obj = existing.first()
+            if obj is not None:
+                for key, val in fields.items():
+                    setattr(obj, key, val)
+                obj.save(update_fields=[*fields.keys(), "updated_at"])
                 skipped_count += 1
+            else:
+                Exercise.objects.create(
+                    slug=slug,
+                    gym=None,
+                    created_by=None,
+                    **fields,
+                )
+                created_count += 1
 
         self.stdout.write(
             self.style.SUCCESS(
