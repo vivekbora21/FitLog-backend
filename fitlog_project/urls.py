@@ -1,13 +1,15 @@
+from django.conf import settings
+from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+from rest_framework_simplejwt.views import TokenRefreshView
 
 from users.views import (
     RegisterView, LoginView, LogoutView, MeView, ChangePasswordView,
     PasswordResetRequestView, PasswordResetConfirmView, DeleteAccountView, ExportUserDataView,
-    AdminUserListView, AdminUserDetailView, AdminRoleListView,
 )
+from users.admin_views import AdminUserListView, AdminUserDetailView, AdminRoleListView
 from gyms.views import GymViewSet, GymBranchViewSet, GymHolidayViewSet
 from memberships.views import (
     GymMembershipViewSet, TrainerClientViewSet, GymInvitationViewSet,
@@ -15,7 +17,7 @@ from memberships.views import (
 )
 from exercises.views import ExerciseViewSet, MuscleGroupViewSet, EquipmentTypeViewSet
 from workouts.views import WorkoutSessionViewSet, RoutineViewSet, AssignedWorkoutViewSet, CardioEntryViewSet, CalorieBurnHistoryView, CreateWorkoutPlanView
-from nutrition.views import NutritionDayView, MealEntryViewSet, MacroTargetView, FoodViewSet, RecommendedMacroTargetView, RecentFoodsView, RepeatYesterdayView, NutritionHistoryView, MealPlanOptionsView
+from nutrition.views import NutritionDayView, MealEntryViewSet, MacroTargetView, FoodViewSet, RecommendedMacroTargetView, RecentFoodsView, RepeatYesterdayView, NutritionHistoryView
 from progress.views import WeightEntryViewSet, BodyMeasurementViewSet, PersonalRecordViewSet, DailyLogViewSet, ProgressPhotoViewSet, PersonalRecordTrendView
 from notifications.views import NotificationViewSet
 from core.views import AuditLogViewSet
@@ -73,7 +75,6 @@ urlpatterns = [
     path('api/invitations/<uuid:token>/decline/', DeclineInvitationView.as_view(), name='decline_invitation'),
     path('api/nutrition/macro-targets/', MacroTargetView.as_view(), name='macro_targets'),
     path('api/nutrition/macro-targets/recommended/', RecommendedMacroTargetView.as_view(), name='macro_targets_recommended'),
-    path('api/nutrition/meal-plan-options/', MealPlanOptionsView.as_view(), name='meal_plan_options'),
     path('api/nutrition/recent-foods/', RecentFoodsView.as_view(), name='recent_foods'),
     path('api/nutrition/repeat-yesterday/', RepeatYesterdayView.as_view(), name='repeat_yesterday'),
     path('api/nutrition/history/', NutritionHistoryView.as_view(), name='nutrition_history'),
@@ -91,3 +92,6 @@ urlpatterns = [
     # Catch-all must come after the router so it doesn't shadow routes like /api/nutrition/meals/
     path('api/nutrition/<str:date_str>/', NutritionDayView.as_view(), name='nutrition_day'),
 ]
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

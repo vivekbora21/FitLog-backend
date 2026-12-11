@@ -39,14 +39,6 @@ class User(AbstractUser):
     REQUIRED_FIELDS = ['username', 'first_name', 'last_name']
 
     @property
-    def phone_number(self):
-        return self.phone
-
-    @phone_number.setter
-    def phone_number(self, value):
-        self.phone = value
-
-    @property
     def is_super_admin(self):
         return (bool(self.role_id) and self.role.name == Role.SUPER_ADMIN) or bool(self.is_superuser)
 
@@ -90,8 +82,8 @@ class UserProfile(UUIDTimeStampedModel):
         ('IMPERIAL', 'Imperial (lbs / inches)'),
     ]
 
-    # Drives which food templates nutrition.indian_meals offers (see that
-    # module); independent of fitness_goal/activity_level.
+    # Dietary preference stored on the user's profile; independent of
+    # fitness_goal/activity_level.
     DIET_CHOICES = [
         ('VEG', 'Vegetarian'),
         ('EGG', 'Eggetarian (veg + eggs)'),

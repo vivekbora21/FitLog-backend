@@ -1,6 +1,7 @@
 from django.utils import timezone as django_timezone
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import TokenError, InvalidToken
+from .utils import canonicalize_timezone
 
 
 class TimezoneMiddleware:
@@ -29,16 +30,7 @@ class TimezoneMiddleware:
                 tz_name = getattr(profile, 'timezone', None)
 
         if tz_name:
-            COMMON_TIMEZONE_ALIASES = {
-                'Asia/Calcutta': 'Asia/Kolkata',
-                'Asia/Katmandu': 'Asia/Kathmandu',
-                'Asia/Saigon': 'Asia/Ho_Chi_Minh',
-                'US/Eastern': 'America/New_York',
-                'US/Central': 'America/Chicago',
-                'US/Mountain': 'America/Denver',
-                'US/Pacific': 'America/Los_Angeles',
-            }
-            canonical_tz = COMMON_TIMEZONE_ALIASES.get(tz_name, tz_name)
+            canonical_tz = canonicalize_timezone(tz_name)
             try:
                 django_timezone.activate(canonical_tz)
             except Exception:

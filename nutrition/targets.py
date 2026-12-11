@@ -6,8 +6,8 @@ Reference point (Diet Plan sheet): 31 y/o male, 77.76 kg, ~174.5 cm, moderate
 activity -> BMR ~1,718 kcal, maintenance ~2,660 kcal, ~500 kcal deficit -> 2,160 kcal,
 165 g protein (2.1 g/kg).
 """
-from datetime import date
 from django.utils import timezone
+from core.utils import calculate_age, mifflin_st_jeor_bmr
 
 from progress.models import WeightEntry
 from workouts.models import JourneyProgram, WorkoutSession
@@ -58,13 +58,8 @@ FAT_SHARE_OF_CALORIES = 0.25
 MIN_CALORIES = {'MALE': 1500, 'FEMALE': 1200}
 
 
-def mifflin_st_jeor_bmr(weight_kg, height_cm, age_years, sex):
-    base = 10 * weight_kg + 6.25 * height_cm - 5 * age_years
-    return base + 5 if sex == 'MALE' else base - 161
-
-
 def _age_on(dob, today):
-    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    return calculate_age(dob, today) or 0
 
 
 def calculate_recommended_targets(user, today=None):

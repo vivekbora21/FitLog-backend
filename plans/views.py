@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import timedelta
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.generics import get_object_or_404
@@ -14,7 +14,7 @@ from exercises.models import Exercise
 from .models import Blueprint, TrainingSplit
 from .serializers import (
     BlueprintSerializer, TrainingSplitSerializer,
-    PlanPreviewRequestSerializer, PlanCreateRequestSerializer, PlanOptionsRequestSerializer,
+    PlanPreviewRequestSerializer, PlanCreateRequestSerializer,
     GoalWeightRecommendationRequestSerializer, UpdateWeekdaysRequestSerializer,
 )
 from .services import plan_generator
@@ -166,78 +166,6 @@ class PlanViewSet(viewsets.ViewSet):
             duration_days=data['duration_days'],
         )
         return Response({'goal_weight_kg': goal_weight_kg})
-
-    @action(detail=False, methods=['post'], url_path='options')
-    def options(self, request):
-        """"Choose from multiple" entry point: instead of the caller picking
-        one days_per_week/split up front (`preview`/`create` always resolve
-        to exactly one generated plan), this computes one full preview per
-        approved (days_per_week, split) combination at the member's
-        equipment level and mode, so the client can show them side by side
-        before the member commits to one via `create`."""
-        serializer = PlanOptionsRequestSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        data = serializer.validated_data
-
-        mode = data['mode']
-        equipment_level = data.get('equipment_level') or DEFAULT_EQUIPMENT_LEVEL
-        blueprint = Blueprint.objects.filter(mode=mode, is_active=True).order_by('display_order', 'name').first()
-        if not blueprint:
-            raise ValidationError('No matching blueprint found.')
-
-        options = []
-        for days_per_week, slugs in DAYS_TO_SPLIT_SLUGS.items():
-            if data.get('days_per_week') and data['days_per_week'] != days_per_week:
-                continue
-            for slug in slugs:
-                if not is_split_approved(slug, equipment_level):
-                    continue
-                split = TrainingSplit.objects.filter(slug=slug, is_active=True).first()
-                if not split or not is_catalog_complete(split):
-                    continue
-                if data.get('experience') not in (split.experience_levels or ['BEGINNER', 'INTERMEDIATE', 'ADVANCED']):
-                    continue
-                if mode not in (split.compatible_goals or [mode]):
-                    continue
-                if data.get('session_duration_minutes') and split.estimated_session_minutes > data['session_duration_minutes']:
-                    continue
-                option_inputs = {**data, 'days_per_week': days_per_week, 'split_slug': slug}
-                try:
-                    roadmap = self._generate_roadmap(blueprint, option_inputs, split)
-                except ValueError:
-                    continue
-                options.append({
-                    'split_slug': slug,
-                    'split_name': split.name,
-                    'split_description': split.description,
-                    'days_per_week': days_per_week,
-                    'summary': roadmap['summary'],
-                    'engine': roadmap['engine'],
-                    'estimated_session_minutes': split.estimated_session_minutes,
-                    'experience_levels': split.experience_levels,
-                    'compatible_goals': split.compatible_goals,
-                    'equipment_requirements': split.equipment_requirements,
-                    'muscle_groups': split.muscle_groups,
-                })
-
-        if not options:
-            return Response({
-                'can_start': False,
-                'code': NO_SUPPORTED_SPLIT_CODE,
-                'detail': f"No supported training split exists at '{equipment_level}' equipment.",
-                'supported_combinations': approved_combinations(),
-            }, status=status.HTTP_200_OK)
-        # Stable ranking is shared by both clients: experience-fit first, then
-        # shorter sessions, with the catalog order as the final tie-breaker.
-        options.sort(key=lambda option: (option['estimated_session_minutes'], option['days_per_week'], option['split_slug']))
-        primary = options[0]
-        primary['is_recommended'] = True
-        primary['recommendation_reason'] = (
-            f"Matches your {data.get('experience', 'INTERMEDIATE').lower()} experience, "
-            f"{mode.lower()} goal, and available equipment."
-        )
-        return Response({'mode': mode, 'equipment_level': equipment_level, 'recommended': primary['split_slug'], 'options': options})
 
     @transaction.atomic
     def create(self, request):

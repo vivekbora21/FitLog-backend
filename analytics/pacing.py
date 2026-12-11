@@ -2,7 +2,7 @@ from datetime import date, timedelta
 from django.db import models
 from django.utils import timezone
 from progress.models import WeightEntry, PersonalRecord, BodyMeasurement, DailyLog
-from workouts.models import JourneyProgram, ProgramDay, WorkoutSession, CardioEntry
+from workouts.models import JourneyProgram, CardioEntry
 from nutrition.models import NutritionDay
 from nutrition.targets import get_or_create_macro_target, sleep_target_label, steps_target_label, weekly_workouts_target as resolve_weekly_workouts
 
@@ -335,7 +335,7 @@ def calculate_journey_pacing(user, program=None):
 
     # 3. PILLAR: Strength & Overload Index
     tracked_prs = []
-    compound_prs = PersonalRecord.objects.filter(user=user).select_related('exercise')
+    compound_prs = PersonalRecord.objects.filter(user=user).select_related('exercise', 'exercise__primary_muscle')
 
     if program.focus_exercise:
         focus_pr = compound_prs.filter(exercise=program.focus_exercise).first()

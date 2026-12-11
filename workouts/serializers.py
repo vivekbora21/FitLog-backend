@@ -8,7 +8,6 @@ from .calories import profile_calorie_inputs
 from .models import Routine, RoutineExercise, AssignedWorkout, WorkoutSession, WorkoutExercise, WorkoutSet, ProgramDay, CardioEntry, JourneyProgram, ProgramDayExerciseSwap
 from .plan_state import resolve_current_day
 from exercises.models import Exercise
-from exercises.serializers import ExerciseSerializer
 from gyms.models import Gym
 from progress.models import PersonalRecord
 from progress.records import recompute_personal_records, MAX_PR_REPS, MIN_PR_WEIGHT_RATIO
@@ -267,12 +266,13 @@ class WorkoutSessionSerializer(serializers.ModelSerializer):
             assigned.save()
 
             # Notify trainer
+            routine_label = assigned.routine.name if assigned.routine else 'Assigned workout'
             Notification.objects.create(
                 recipient=assigned.trainer,
                 actor=user,
                 gym=assigned.gym,
                 verb='WORKOUT_COMPLETED',
-                message=f"{user.get_full_name() or user.email} completed assigned workout: {assigned.routine.name}",
+                message=f"{user.get_full_name() or user.email} completed assigned workout: {routine_label}",
                 target_type='WorkoutSession',
                 target_id=str(session.id)
             )

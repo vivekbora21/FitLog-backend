@@ -35,13 +35,6 @@ class TrainingSplitSerializer(serializers.ModelSerializer):
 TRIVIAL_GOAL_MODES = ('FOCUS', 'HABIT')
 TRIVIAL_GOAL_DELTA_KG = 2.0
 
-# Spec v1.6 section 4.3/V-05 GOAL_WEIGHT_REQUIRED: Cut/Bulk cannot compute
-# a calorie_delta without a goal weight. The plan engine itself flags this with
-# a block message ('GOAL_WEIGHT_REQUIRED') and returns can_start = False on preview
-# (spec section 5 & section 10 Case B). For /api/plans/options/, a goal weight is
-# strictly required in the serializer to generate comparisons.
-GOAL_WEIGHT_REQUIRED_MODES = ('CUT', 'BULK')
-
 # Spec v1.6 section 4.3: only meaningful for RECOMP (the engine ignores it
 # for every other mode -- see workouts/plan_engine/engine.py), matching the
 # engine's own `RecompDirection` enum values exactly (lower snake_case), so
@@ -174,41 +167,3 @@ class GoalWeightRecommendationRequestSerializer(serializers.Serializer):
     duration_days = serializers.IntegerField(
         min_value=JourneyProgram.MIN_DURATION_DAYS, max_value=JourneyProgram.MAX_DURATION_DAYS
     )
-
-
-class PlanOptionsRequestSerializer(serializers.Serializer):
-    """Input for `PlanViewSet.options` ("choose from multiple"): everything
-    `PlanPreviewRequestSerializer` needs EXCEPT `days_per_week`/`weekdays`/
-    `split_slug` -- the whole point of this endpoint is to compute one
-    option per approved (days_per_week, split) combination at the member's
-    equipment level, not take days_per_week as an input."""
-    mode = serializers.ChoiceField(choices=JourneyProgram.MODE_CHOICES)
-    days_per_week = serializers.IntegerField(min_value=2, max_value=6, required=False)
-    duration_days = serializers.IntegerField(
-        min_value=JourneyProgram.MIN_DURATION_DAYS, max_value=JourneyProgram.MAX_DURATION_DAYS
-    )
-    equipment_level = serializers.ChoiceField(
-        choices=list(EQUIPMENT_LEVELS), required=False, default=DEFAULT_EQUIPMENT_LEVEL
-    )
-    experience = serializers.ChoiceField(
-        choices=['BEGINNER', 'INTERMEDIATE', 'ADVANCED'], required=False, default='INTERMEDIATE'
-    )
-    session_duration_minutes = serializers.IntegerField(min_value=20, max_value=180, required=False)
-    activity_level = serializers.ChoiceField(
-        choices=[c[0] for c in UserProfile.ACTIVITY_CHOICES], required=False, default='MODERATE'
-    )
-    current_weight_kg = serializers.FloatField()
-    goal_weight_kg = serializers.FloatField(required=False)
-    height_cm = serializers.FloatField()
-    age = serializers.IntegerField()
-    sex = serializers.ChoiceField(choices=['MALE', 'FEMALE'])
-    recomp_direction = serializers.ChoiceField(choices=RECOMP_DIRECTION_CHOICES, required=False)
-
-    def validate(self, attrs):
-        mode = attrs.get('mode')
-        goal_weight_kg = attrs.get('goal_weight_kg')
-        if mode in GOAL_WEIGHT_REQUIRED_MODES and goal_weight_kg is None:
-            raise serializers.ValidationError(
-                {'goal_weight_kg': f'goal_weight_kg is required for {mode} mode.'}
-            )
-        return attrs

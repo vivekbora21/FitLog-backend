@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone as dt_timezone
+from datetime import datetime, timezone as dt_timezone
 from io import StringIO
 from unittest.mock import patch
 from django.core.management import call_command
@@ -8,7 +8,7 @@ from rest_framework import status
 from users.models import User, UserProfile
 from gyms.models import Gym
 from memberships.models import GymMembership, TrainerClientAssignment
-from workouts.models import WorkoutSession, WorkoutExercise, WorkoutSet, JourneyProgram
+from workouts.models import WorkoutSession, WorkoutExercise, WorkoutSet
 from exercises.models import MuscleGroup, EquipmentType, Exercise
 
 
@@ -33,10 +33,22 @@ class TimezoneMiddlewareTests(TestCase):
     @patch('django.utils.timezone.now')
     def test_plan_start_date_uses_member_local_date_not_utc(self, mock_now):
         mock_now.return_value = self.FIXED_NOW
+        call_command('seed_blueprints')
+        call_command('seed_training_splits')
         _, kolkata_client = self._authed_client('ist@example.com', 'ist-user', 'Asia/Kolkata')
         res = kolkata_client.post(
-            '/api/workouts/sessions/start-journey/',
-            {'mode': 'CUT', 'duration_days': 30, 'start_weight_kg': 80},
+            '/api/plans/',
+            {
+                'mode': 'CUT',
+                'duration_days': 30,
+                'days_per_week': 4,
+                'weekdays': [1, 2, 4, 5],
+                'current_weight_kg': 80,
+                'goal_weight_kg': 77,
+                'height_cm': 178,
+                'age': 28,
+                'sex': 'MALE',
+            },
             format='json',
         )
         self.assertEqual(res.status_code, 201, res.data)
@@ -45,10 +57,22 @@ class TimezoneMiddlewareTests(TestCase):
     @patch('django.utils.timezone.now')
     def test_plan_start_date_still_correct_for_utc_user(self, mock_now):
         mock_now.return_value = self.FIXED_NOW
+        call_command('seed_blueprints')
+        call_command('seed_training_splits')
         _, utc_client = self._authed_client('utc@example.com', 'utc-user', 'UTC')
         res = utc_client.post(
-            '/api/workouts/sessions/start-journey/',
-            {'mode': 'CUT', 'duration_days': 30, 'start_weight_kg': 80},
+            '/api/plans/',
+            {
+                'mode': 'CUT',
+                'duration_days': 30,
+                'days_per_week': 4,
+                'weekdays': [1, 2, 4, 5],
+                'current_weight_kg': 80,
+                'goal_weight_kg': 77,
+                'height_cm': 178,
+                'age': 28,
+                'sex': 'MALE',
+            },
             format='json',
         )
         self.assertEqual(res.status_code, 201, res.data)

@@ -1,5 +1,4 @@
 import os
-import uuid
 from datetime import date, timedelta
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone

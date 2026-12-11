@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from django.db import transaction
 from django.utils import timezone
 
-from .models import JourneyProgram, ProgramDay
+from .models import JourneyProgram
 
 
 def _scheduled_date(program, day):

@@ -94,4 +94,4 @@ class MacroTargetSerializer(serializers.ModelSerializer):
         read_only_fields = ['user']
 
     def get_exercise_calories(self, obj):
-        return exercise_calories_today(obj.user)
+        return exercise_calories_today(obj.user, self.context.get('target_date'))

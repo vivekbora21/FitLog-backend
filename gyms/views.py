@@ -8,6 +8,7 @@ from django.utils.text import slugify
 from .models import Gym, GymBranch, GymOpeningHours, GymHoliday
 from .serializers import GymSerializer, GymDirectorySerializer, GymBranchWriteSerializer, GymOpeningHoursSerializer, GymHolidaySerializer
 from memberships.models import GymMembership
+from memberships.permissions import require_active_gym_owner
 from core.models import AuditLog
 from users.models import Role
 from users.services import sync_platform_role
@@ -20,10 +21,7 @@ DEFAULT_HOURS_BY_DAY = {
 
 
 def _require_active_owner(user, gym):
-    if not GymMembership.objects.filter(
-        user=user, gym=gym, role='OWNER', status='ACTIVE'
-    ).exists():
-        raise PermissionDenied('Only an active gym owner can do this.')
+    require_active_gym_owner(user, gym)
 
 
 class GymViewSet(viewsets.ModelViewSet):

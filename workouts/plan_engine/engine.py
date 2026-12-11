@@ -22,6 +22,7 @@ weight and no override (4.3's formula needs the goal to derive
 
 import math
 
+from core.utils import mifflin_st_jeor_bmr
 from . import config
 from .domain import (
     Experience,
@@ -44,8 +45,7 @@ def _sign(x: float) -> int:
 
 
 def _bmr(sex: str, weight_kg: float, height_cm: float, age: int) -> float:
-    base = 10 * weight_kg + 6.25 * height_cm - 5 * age
-    return base + 5 if sex == "male" else base - 161
+    return mifflin_st_jeor_bmr(weight_kg, height_cm, age, sex)
 
 
 def _activity_factor(activity_level) -> float:

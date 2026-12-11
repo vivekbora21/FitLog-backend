@@ -339,15 +339,16 @@ class WorkoutSession(UUIDTimeStampedModel):
     def total_volume_kg(self):
         total = 0.0
         for we in self.exercises.all():
-            for s in we.sets.filter(completed=True):
-                total += (s.weight_kg * s.reps)
+            for s in we.sets.all():
+                if s.completed:
+                    total += (s.weight_kg * s.reps)
         return round(total, 1)
 
     def total_calories(self):
         total = 0
         for we in self.exercises.all():
-            for s in we.sets.filter(completed=True):
-                if s.calories:
+            for s in we.sets.all():
+                if s.completed and s.calories:
                     total += s.calories
         return total or None
 
@@ -398,9 +399,6 @@ class WorkoutSet(UUIDTimeStampedModel):
 
     class Meta:
         ordering = ['set_number']
-
-    def volume_kg(self):
-        return round(self.weight_kg * self.reps, 1) if self.completed else 0.0
 
     def estimate_calories(self, weight_kg, age=None, sex=None):
         """Server-side calorie estimate for when the client didn't supply one.

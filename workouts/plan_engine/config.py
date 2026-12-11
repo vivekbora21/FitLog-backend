@@ -124,14 +124,3 @@ GOAL_MIN_DELTA_KG = 0.5
 
 # --- V-09 BMI floor for a Cut goal ---------------------------------------
 MIN_GOAL_BMI = 18.5
-
-# --- 4.10 mode-change defaults (used by callers of the engine, not by the
-# engine itself, which is stateless -- kept here since it is a section-4
-# constant) ---
-DEFAULT_DURATION_DAYS_BY_MODE = {
-    Mode.CUT: 60,
-    Mode.BULK: 90,
-    Mode.RECOMP: 45,
-    Mode.FOCUS: 30,
-    Mode.HABIT: 30,
-}

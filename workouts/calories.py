@@ -8,7 +8,8 @@ Picks the most specific model the logged data allows:
      account for both speed and incline.
   3. Otherwise -> MET x body weight x time, with MET scaled by intensity zone.
 """
-from datetime import date
+from django.utils import timezone
+from core.utils import calculate_age
 
 # Fallback MET per modality at a moderate (Zone 2) effort, for exercises without a catalog MET.
 MODALITY_MET = {
@@ -62,11 +63,7 @@ def intensity_multiplier(intensity):
 
 
 def age_from_date_of_birth(dob, today=None):
-    if not dob:
-        return None
-    today = today or date.today()
-    age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
-    return age if 0 < age < 120 else None
+    return calculate_age(dob, today or timezone.localdate())
 
 
 def profile_calorie_inputs(user):

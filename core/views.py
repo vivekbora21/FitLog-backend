@@ -21,7 +21,7 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
                 status='ACTIVE'
             ).exists()
             if is_staff:
-                qs = AuditLog.objects.filter(gym_id=gym_id).order_by('-created_at')
+                qs = AuditLog.objects.filter(gym_id=gym_id).select_related('actor', 'gym').order_by('-created_at')
                 if resource_id:
                     qs = qs.filter(resource_id=resource_id)
                 return qs

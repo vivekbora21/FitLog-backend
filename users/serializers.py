@@ -1,12 +1,12 @@
 import re
-from datetime import date
 from zoneinfo import available_timezones
-from django.contrib.auth import password_validation, authenticate
+from django.contrib.auth import password_validation
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone as django_timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+from core.utils import canonicalize_timezone
 from .models import User, UserProfile, Role
 
 _VALID_TIMEZONES = available_timezones()
@@ -24,22 +24,13 @@ class UserProfileSerializer(serializers.ModelSerializer):
 
     def validate_timezone(self, value):
         from zoneinfo import ZoneInfo
-        COMMON_TIMEZONE_ALIASES = {
-            'Asia/Calcutta': 'Asia/Kolkata',
-            'Asia/Katmandu': 'Asia/Kathmandu',
-            'Asia/Saigon': 'Asia/Ho_Chi_Minh',
-            'US/Eastern': 'America/New_York',
-            'US/Central': 'America/Chicago',
-            'US/Mountain': 'America/Denver',
-            'US/Pacific': 'America/Los_Angeles',
-        }
-        canonical = COMMON_TIMEZONE_ALIASES.get(value, value)
+        canonical = canonicalize_timezone(value)
         try:
             ZoneInfo(canonical)
             return canonical
         except Exception:
             pass
-        if canonical in available_timezones():
+        if canonical in _VALID_TIMEZONES:
             return canonical
         raise serializers.ValidationError('Unknown IANA timezone name.')
 

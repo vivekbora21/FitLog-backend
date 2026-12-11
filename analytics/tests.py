@@ -6,7 +6,7 @@ from users.models import User
 from workouts.models import CardioEntry, JourneyProgram, ProgramDay, Routine, WorkoutSession
 from progress.models import DailyLog, WeightEntry
 from nutrition.models import MacroTarget, NutritionDay, MealEntry
-from analytics.pacing import resolve_start_weight, resolve_target_weekly_rate, resolve_target_weight, calculate_journey_pacing
+from analytics.pacing import calculate_journey_pacing
 
 class AnalyticsAdherenceTests(TestCase):
     def setUp(self):
@@ -356,51 +356,6 @@ class RightPathPacingEngineTests(TestCase):
         insight = pacing['copilot_insight']
         self.assertIn("2,360 kcal/day", insight)
         self.assertIn("200 kcal above your 2,160 kcal target", insight)
-
-    def test_start_journey_deduplication_and_rate_resolution(self):
-        # Test start_journey endpoint resolving start weight and default weekly rate
-        response = self.client.post('/api/workouts/sessions/start-journey/', {
-            'mode': 'CUT',
-            'duration_days': 60,
-            'start_weight_kg': 82.5,
-        }, format='json')
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        data = response.json()
-        program = data['program']
-        self.assertEqual(program['start_weight_kg'], 82.5)
-        self.assertEqual(program['target_weekly_rate_kg'], -0.5)
-        # 82.5 + (-0.5 * (60 / 7)) = 82.5 - 4.2857 = 78.2
-        self.assertEqual(program['target_weight_kg'], 78.2)
-
-        # Check pacing payload includes copilot_insight referencing macro target
-        pacing = data['pacing']
-        self.assertIn('copilot_insight', pacing)
-        self.assertIn('165g protein target (2,160 kcal/day)', pacing['copilot_insight'])
-
-        # Verify WeightEntry was created for today
-        latest_w = WeightEntry.objects.filter(user=self.user, date=date.today()).first()
-        self.assertIsNotNone(latest_w)
-        self.assertEqual(latest_w.weight_kg, 82.5)
-
-
-
-    def test_start_journey_accepts_target_end_date(self):
-        end_date = date.today() + timedelta(days=99)
-        response = self.client.post('/api/workouts/sessions/start-journey/', {
-            'mode': 'CUT',
-            'end_date': end_date.isoformat(),
-            'start_weight_kg': 82.5,
-        }, format='json')
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(response.json()['program']['duration_days'], 100)
-        program = JourneyProgram.objects.get(user=self.user, active=True)
-        self.assertEqual(program.days.count(), 100)
-
-    def test_start_journey_rejects_out_of_range_length(self):
-        for payload in ({'duration_days': 3}, {'duration_days': 400}, {'end_date': 'not-a-date'}, {}):
-            response = self.client.post('/api/workouts/sessions/start-journey/', {'mode': 'CUT', **payload}, format='json')
-            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, payload)
-        self.assertFalse(JourneyProgram.objects.filter(user=self.user).exists())
 
     def test_cardio_phase_scales_with_plan_length(self):
         program = JourneyProgram(duration_days=120, target_cardio_minutes_early=120, target_cardio_minutes_later=150)

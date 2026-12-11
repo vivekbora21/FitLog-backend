@@ -11,12 +11,12 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from .models import GymMembership, TrainerClientAssignment, GymInvitation, GymJoinRequest
+from .permissions import require_active_gym_owner
 from .serializers import (
     GymMembershipSerializer, TrainerClientAssignmentSerializer,
     GymInvitationSerializer, GymJoinRequestSerializer,
 )
 from core.models import AuditLog
-from core.permissions import IsGymOwner, IsTrainer
 from gyms.models import Gym, GymBranch
 from notifications.models import Notification
 from users.models import Role
@@ -24,10 +24,7 @@ from users.services import sync_platform_role
 
 
 def _require_active_owner(user, gym_id):
-    if not GymMembership.objects.filter(
-        user=user, gym_id=gym_id, role='OWNER', status='ACTIVE'
-    ).exists():
-        raise PermissionDenied('Only an active gym owner can do this.')
+    require_active_gym_owner(user, gym_id)
 
 
 def _resolve_branch(gym, branch_id):
@@ -195,10 +192,11 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
         )
 
     def _require_owner_for(self, membership):
-        if not GymMembership.objects.filter(
-            user=self.request.user, gym_id=membership.gym_id, role='OWNER', status='ACTIVE'
-        ).exists():
-            raise PermissionDenied('Only an active gym owner can manage this membership.')
+        require_active_gym_owner(
+            self.request.user,
+            membership.gym_id,
+            'Only an active gym owner can manage this membership.',
+        )
 
     @action(detail=True, methods=['post'])
     @transaction.atomic
@@ -347,11 +345,11 @@ class TrainerClientViewSet(viewsets.ModelViewSet):
         )
 
     def _require_owner(self, instance):
-        if not GymMembership.objects.filter(
-            user=self.request.user, gym_id=instance.trainer_membership.gym_id,
-            role='OWNER', status='ACTIVE'
-        ).exists():
-            raise PermissionDenied('Only an active gym owner can manage trainer assignments.')
+        require_active_gym_owner(
+            self.request.user,
+            instance.trainer_membership.gym_id,
+            'Only an active gym owner can manage trainer assignments.',
+        )
 
     def perform_update(self, serializer):
         self._require_owner(serializer.instance)

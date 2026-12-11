@@ -1,6 +1,5 @@
 from rest_framework import serializers
 from .models import WeightEntry, BodyMeasurement, PersonalRecord, DailyLog, ProgressPhoto
-from exercises.serializers import ExerciseSerializer
 
 class WeightEntrySerializer(serializers.ModelSerializer):
     class Meta:

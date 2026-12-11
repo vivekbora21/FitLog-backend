@@ -6,6 +6,8 @@ orchestrator and this logic can be unit-tested and reused on its own.
 """
 from collections import Counter
 from datetime import timedelta
+from django.utils import timezone
+from progress.models import PersonalRecord
 
 
 def compute_session_aggregates(all_sessions, today):
@@ -33,7 +35,7 @@ def compute_session_aggregates(all_sessions, today):
     if best_session and best_session.total_volume_kg() > 0:
         best_session_data = {
             'title': best_session.title,
-            'date': best_session.started_at.strftime('%Y-%m-%d'),
+            'date': timezone.localtime(best_session.started_at).strftime('%Y-%m-%d'),
             'volume_kg': round(best_session.total_volume_kg(), 1),
         }
 
@@ -51,8 +53,8 @@ def compute_session_aggregates(all_sessions, today):
 
     volume_trend = [
         {
-            'date': s.started_at.strftime('%Y-%m-%d'),
-            'label': s.started_at.strftime('%b %d'),
+            'date': timezone.localtime(s.started_at).strftime('%Y-%m-%d'),
+            'label': timezone.localtime(s.started_at).strftime('%b %d'),
             'title': s.title,
             'volume_kg': round(s.total_volume_kg(), 1),
             'duration_min': round(s.duration_seconds / 60),
@@ -65,7 +67,7 @@ def compute_session_aggregates(all_sessions, today):
     for w_idx in range(4):
         w_start = today - timedelta(days=(3 - w_idx) * 7 + today.weekday())
         w_end = w_start + timedelta(days=6)
-        w_sessions = [s for s in all_sessions if w_start <= s.started_at.date() <= w_end]
+        w_sessions = [s for s in all_sessions if w_start <= timezone.localtime(s.started_at).date() <= w_end]
         w_vol = round(sum(s.total_volume_kg() for s in w_sessions), 1)
         w_dur = round(sum(s.duration_seconds for s in w_sessions) / 60)
         w_sets = sum(1 for s in w_sessions for we in s.exercises.all() for st in we.sets.all() if st.completed)
@@ -81,6 +83,7 @@ def compute_session_aggregates(all_sessions, today):
     # Aggregated Exercise Performance & Stats Table
     exercise_agg = {}
     for s in all_sessions:
+        s_date_str = timezone.localtime(s.started_at).strftime('%Y-%m-%d')
         for we in s.exercises.all():
             ex_name = we.exercise.name
             muscle = we.exercise.primary_muscle.name if we.exercise.primary_muscle else 'Full Body'
@@ -92,7 +95,7 @@ def compute_session_aggregates(all_sessions, today):
                     'best_reps': 0,
                     'total_volume_kg': 0.0,
                     'estimated_1rm': 0.0,
-                    'best_date': s.started_at.strftime('%Y-%m-%d'),
+                    'best_date': s_date_str,
                 }
             for st in we.sets.all():
                 if st.completed:
@@ -100,11 +103,11 @@ def compute_session_aggregates(all_sessions, today):
                     r = st.reps
                     vol = w * r
                     exercise_agg[ex_name]['total_volume_kg'] += vol
-                    e1rm = round(w * (1 + r / 30.0), 1) if r > 1 else w
+                    e1rm = PersonalRecord.calculate_epley_1rm(w, r)
                     if w > exercise_agg[ex_name]['best_weight_kg'] or (w == exercise_agg[ex_name]['best_weight_kg'] and r > exercise_agg[ex_name]['best_reps']):
                         exercise_agg[ex_name]['best_weight_kg'] = w
                         exercise_agg[ex_name]['best_reps'] = r
-                        exercise_agg[ex_name]['best_date'] = s.started_at.strftime('%Y-%m-%d')
+                        exercise_agg[ex_name]['best_date'] = s_date_str
                     if e1rm > exercise_agg[ex_name]['estimated_1rm']:
                         exercise_agg[ex_name]['estimated_1rm'] = e1rm
 

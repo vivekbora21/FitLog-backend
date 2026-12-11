@@ -269,7 +269,7 @@ def build_export_pdf(user) -> bytes:
     flow.append(Spacer(1, 5 * mm))
 
     sessions = list(
-        WorkoutSession.objects.filter(user=user).prefetch_related('exercises').order_by('started_at')
+        WorkoutSession.objects.filter(user=user).select_related('routine').prefetch_related('exercises__sets').order_by('started_at')
     )
     nutrition_days = list(NutritionDay.objects.filter(user=user).prefetch_related('meals').order_by('date'))
     prs = list(PersonalRecord.objects.filter(user=user).select_related('exercise').order_by('-achieved_at'))
@@ -297,16 +297,16 @@ def build_export_pdf(user) -> bytes:
     _fact_section(flow, 'Profile', profile_pairs)
 
     volume_chart = _growth_chart(
-        [(s.started_at.date().isoformat(), s.total_volume_kg()) for s in sessions],
+        [(timezone.localtime(s.started_at).date().isoformat(), s.total_volume_kg()) for s in sessions],
         BRAND, value_fmt=lambda v: f'{round(v):,}',
     )
     _section(
         flow, 'Workout Sessions',
         [
             [
-                s.started_at.strftime('%d %b %Y'),
+                timezone.localtime(s.started_at).strftime('%d %b %Y'),
                 s.title or (s.routine.name if s.routine else 'Session'),
-                str(s.exercises.count()),
+                str(len(s.exercises.all())),
                 f'{round(s.total_volume_kg(), 1)} kg',
                 f'{round(s.duration_seconds / 60)} min',
             ]

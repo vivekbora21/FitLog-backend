@@ -209,15 +209,13 @@ class JourneyDetailTests(TestCase):
         self.client.force_authenticate(self.user)
 
     def test_journey_detail_returns_200_for_valid_journey(self):
-        start_res = self.client.post(
-            '/api/workouts/sessions/start-journey/',
-            {'mode': 'CUT', 'duration_days': 30, 'start_weight_kg': 80},
-            format='json',
+        program = JourneyProgram.objects.create(
+            user=self.user, name='Cut Journey', mode='CUT',
+            start_date=timezone.localdate(), duration_days=30,
+            start_weight_kg=80, active=True,
         )
-        self.assertEqual(start_res.status_code, 201, start_res.data)
-        journey_id = start_res.data['program']['id']
 
-        detail_res = self.client.get(f'/api/workouts/sessions/journey/{journey_id}/')
+        detail_res = self.client.get(f'/api/workouts/sessions/journey/{program.id}/')
         self.assertEqual(detail_res.status_code, 200)
         self.assertIn('days', detail_res.data)
 
@@ -246,6 +244,11 @@ class JourneyDetailTests(TestCase):
                 program=program, day_number=day_number, routine=routine,
                 label=f'Day {day_number}', status='COMPLETED', completed_session=session,
             )
+        for day_number in range(9, 15):
+            ProgramDay.objects.create(
+                program=program, day_number=day_number, routine=routine,
+                label=f'Day {day_number}', status='UPCOMING',
+            )
 
         res = self.client.get(f'/api/workouts/sessions/journey/{program.id}/')
         self.assertEqual(res.status_code, 200)
@@ -256,16 +259,15 @@ class JourneyDetailTests(TestCase):
         self.assertEqual(res.status_code, 404)
 
     def test_journey_detail_404_for_other_users_journey(self):
-        start_res = self.client.post(
-            '/api/workouts/sessions/start-journey/',
-            {'mode': 'CUT', 'duration_days': 30, 'start_weight_kg': 80},
-            format='json',
+        program = JourneyProgram.objects.create(
+            user=self.user, name='Cut Journey', mode='CUT',
+            start_date=timezone.localdate(), duration_days=30,
+            start_weight_kg=80, active=True,
         )
-        journey_id = start_res.data['program']['id']
         other = User.objects.create_user(email='other-journey@example.com', username='other-journey', password='testpassword123')
         intruder = APIClient()
         intruder.force_authenticate(other)
-        res = intruder.get(f'/api/workouts/sessions/journey/{journey_id}/')
+        res = intruder.get(f'/api/workouts/sessions/journey/{program.id}/')
         self.assertEqual(res.status_code, 404)
 
 

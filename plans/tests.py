@@ -565,61 +565,6 @@ class PlanApiTests(TestCase):
         self.assertIsNone(engine['override_source'])
 
 
-class PlanOptionsApiTests(TestCase):
-    """`/api/plans/options/`: "choose from multiple" -- one full preview per
-    approved (days_per_week, split) combination, instead of `preview`'s
-    single first-match blueprint/split."""
-
-    def setUp(self):
-        self.user = User.objects.create_user(email='options@example.com', username='optionsuser', password='testpassword123')
-        self.client = APIClient()
-        self.client.force_authenticate(self.user)
-        from django.core.management import call_command
-        call_command('seed_blueprints')
-        call_command('seed_training_splits')
-
-    def valid_payload(self, **overrides):
-        payload = dict(
-            mode='CUT', duration_days=60, current_weight_kg=85, goal_weight_kg=80,
-            height_cm=180, age=28, sex='MALE',
-        )
-        payload.update(overrides)
-        return payload
-
-    def test_full_gym_returns_one_option_per_approved_days_per_week(self):
-        response = self.client.post('/api/plans/options/', self.valid_payload(), format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        options = response.data['options']
-        # The shared catalog exposes every supported frequency and multiple
-        # alternatives at the same frequency (including the six-day regression).
-        self.assertEqual({o['days_per_week'] for o in options}, {2, 3, 4, 5, 6})
-        self.assertGreaterEqual(sum(o['days_per_week'] == 6 for o in options), 5)
-        self.assertIn('push-pull-legs', {o['split_slug'] for o in options})
-        for option in options:
-            self.assertIn('summary', option)
-            self.assertIn('engine', option)
-
-    def test_minimal_equipment_excludes_bro_split(self):
-        response = self.client.post(
-            '/api/plans/options/', self.valid_payload(equipment_level='minimal'), format='json'
-        )
-        self.assertEqual(response.status_code, 200, response.data)
-        slugs = {o['split_slug'] for o in response.data['options']}
-        # bro-split is full_gym-only (split_approval.py decision 2).
-        self.assertNotIn('bro-split', slugs)
-        self.assertGreaterEqual(len(slugs), 10)
-
-    def test_missing_goal_weight_for_cut_is_rejected(self):
-        payload = self.valid_payload()
-        del payload['goal_weight_kg']
-        response = self.client.post('/api/plans/options/', payload, format='json')
-        self.assertEqual(response.status_code, 400)
-
-    def test_options_do_not_persist_anything(self):
-        self.client.post('/api/plans/options/', self.valid_payload(), format='json')
-        self.assertEqual(JourneyProgram.objects.count(), 0)
-
-
 class SplitApprovalConfigTests(TestCase):
     """Spec v1.6 section 6.7 bullet 2: SPLIT_APPROVAL is the single reviewed
     release-gate config. These pin down its actual contents so a future

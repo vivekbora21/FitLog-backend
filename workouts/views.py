@@ -14,22 +14,13 @@ from django.db.models import Count, Q
 from .models import Routine, RoutineExercise, AssignedWorkout, WorkoutSession, WorkoutExercise, JourneyProgram, ProgramDay, CardioEntry, ProgramDayExerciseSwap
 from progress.records import recompute_personal_records
 from .serializers import RoutineSerializer, AssignedWorkoutSerializer, WorkoutSessionSerializer, ProgramDaySerializer, CardioEntrySerializer, WorkoutPlanCreateSerializer
+from .services import build_journey_detail
 from exercises.models import Exercise
 from memberships.models import TrainerClientAssignment, GymMembership
-from progress.models import WeightEntry, BodyMeasurement, PersonalRecord, DailyLog
-from nutrition.models import NutritionDay
-from nutrition.targets import TargetTimeline, calculate_recommended_targets, get_or_create_macro_target
+from progress.models import DailyLog
 from core.models import AuditLog
 from notifications.models import Notification
-from analytics.pacing import (
-    resolve_start_weight,
-    resolve_target_weekly_rate,
-    resolve_target_weight,
-    calculate_journey_pacing,
-    DEFAULT_WEEKLY_RATES,
-)
 from .plan_state import reconcile_plan, build_plan_state, sync_current_day
-from .aggregates import compute_session_aggregates
 
 class WorkoutSessionViewSet(viewsets.ModelViewSet):
     serializer_class = WorkoutSessionSerializer
@@ -101,20 +92,22 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         ids = [u for u in (as_uuid(i) for i in request.query_params.get('exercises', '').split(',')) if u][:30]
         exclude = as_uuid(request.query_params.get('exclude_session'))
         result = {}
-        for exercise_id in ids:
-            qs = WorkoutExercise.objects.filter(session__user=request.user, exercise_id=exercise_id)
+        if ids:
+            qs = WorkoutExercise.objects.filter(session__user=request.user, exercise_id__in=ids)
             if exclude:
                 qs = qs.exclude(session_id=exclude)
-            latest = qs.select_related('session').prefetch_related('sets').order_by('-session__started_at').first()
-            if not latest:
-                continue
-            result[exercise_id] = {
-                'date': latest.session.started_at.date().isoformat(),
-                'sets': [
-                    {'set_type': s.set_type, 'weight_kg': s.weight_kg, 'reps': s.reps}
-                    for s in latest.sets.all() if s.reps > 0
-                ],
-            }
+            rows = qs.select_related('session').prefetch_related('sets').order_by('exercise_id', '-session__started_at')
+            for latest in rows:
+                ex_key = str(latest.exercise_id)
+                if ex_key in result:
+                    continue
+                result[ex_key] = {
+                    'date': timezone.localtime(latest.session.started_at).date().isoformat(),
+                    'sets': [
+                        {'set_type': s.set_type, 'weight_kg': s.weight_kg, 'reps': s.reps}
+                        for s in latest.sets.all() if s.reps > 0
+                    ],
+                }
         return Response(result)
 
     @action(detail=False, methods=['get'], url_path='recent-exercises')
@@ -136,7 +129,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 'name': row.exercise.name,
                 'primary_muscle_name': row.exercise.primary_muscle.name,
                 'primary_muscle_slug': row.exercise.primary_muscle.slug,
-                'last_date': row.session.started_at.date().isoformat(),
+                'last_date': timezone.localtime(row.session.started_at).date().isoformat(),
             })
             if len(out) >= 15:
                 break
@@ -367,6 +360,16 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         program.save(update_fields=['extension_status', 'updated_at'])
         return Response({'success': True, 'plan_state': build_plan_state(program)})
 
+    @staticmethod
+    def _parse_day_number(raw):
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            raise ValidationError({'day_number': 'day_number must be a positive integer.'})
+        if val < 1:
+            raise ValidationError({'day_number': 'day_number must be a positive integer.'})
+        return val
+
     @action(detail=False, methods=['post'], url_path='update-program-day')
     def update_program_day(self, request):
         user = request.user
@@ -374,21 +377,22 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         new_status = request.data.get('status')
         if not day_number or new_status not in ('COMPLETED', 'MISSED', 'UPCOMING', 'REST'):
             raise ValidationError('day_number and valid status (COMPLETED, MISSED, UPCOMING, REST) required.')
+        day_num = self._parse_day_number(day_number)
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
             raise NotFound('No active program.')
-        pd = program.days.filter(day_number=int(day_number)).first()
+        pd = program.days.filter(day_number=day_num).first()
         if not pd:
             raise NotFound('Program day not found.')
         pd.status = new_status
         pd.save(update_fields=['status', 'updated_at'])
-        if new_status in ('COMPLETED', 'MISSED', 'REST') and int(day_number) == program.current_day:
+        if new_status in ('COMPLETED', 'MISSED', 'REST') and day_num == program.current_day:
             next_day = program.days.filter(day_number__gt=program.current_day, status='UPCOMING').order_by('day_number').first()
             if next_day:
                 program.current_day = next_day.day_number
                 program.save(update_fields=['current_day', 'updated_at'])
-        elif new_status == 'UPCOMING' and int(day_number) < program.current_day:
-            program.current_day = int(day_number)
+        elif new_status == 'UPCOMING' and day_num < program.current_day:
+            program.current_day = day_num
             program.save(update_fields=['current_day', 'updated_at'])
         return Response({'success': True, 'day_number': day_number, 'status': new_status, 'current_day': program.current_day})
 
@@ -405,12 +409,13 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         new_exercise_id = request.data.get('exercise_id')
         if not day_number or not routine_exercise_id or not new_exercise_id:
             raise ValidationError('day_number, routine_exercise_id and exercise_id are required.')
+        day_num = self._parse_day_number(day_number)
 
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
             raise NotFound('No active program.')
 
-        program_day = program.days.filter(day_number=int(day_number)).select_related('routine').first()
+        program_day = program.days.filter(day_number=day_num).select_related('routine').first()
         if not program_day:
             raise NotFound('Program day not found.')
 
@@ -432,7 +437,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
                 defaults={'replacement_exercise': new_exercise}
             )
 
-        day = program.days.filter(day_number=int(day_number)).select_related('routine').prefetch_related(
+        day = program.days.filter(day_number=day_num).select_related('routine').prefetch_related(
             'routine__exercises__exercise', 'routine__exercises__exercise__primary_muscle'
         ).first()
         return Response(ProgramDaySerializer(day, context={'request': request}).data)
@@ -453,12 +458,13 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         exercises_data = request.data.get('exercises')
         if not day_number or not isinstance(exercises_data, list) or not exercises_data:
             raise ValidationError('day_number and a non-empty exercises list are required.')
+        day_num = self._parse_day_number(day_number)
 
         program = JourneyProgram.objects.filter(user=user, active=True).first()
         if not program:
             raise NotFound('No active program.')
 
-        program_day = program.days.filter(day_number=int(day_number)).first()
+        program_day = program.days.filter(day_number=day_num).first()
         if not program_day:
             raise NotFound('Program day not found.')
 
@@ -505,7 +511,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         program_day.workout_payload = {'exercises': payload_exercises, 'source': 'manual_edit'}
         program_day.save(update_fields=['workout_payload', 'updated_at'])
 
-        day = program.days.filter(day_number=int(day_number)).select_related('routine').prefetch_related(
+        day = program.days.filter(day_number=day_num).select_related('routine').prefetch_related(
             'routine__exercises__exercise', 'routine__exercises__exercise__primary_muscle'
         ).first()
         return Response(ProgramDaySerializer(day, context={'request': request}).data)
@@ -542,455 +548,7 @@ class WorkoutSessionViewSet(viewsets.ModelViewSet):
         program = JourneyProgram.objects.filter(user=request.user, id=journey_id).select_related('focus_exercise').first()
         if not program:
             raise NotFound('Journey not found.')
-
-        plan_state = reconcile_plan(program)
-
-        days = program.days.select_related('routine', 'completed_session').prefetch_related(
-            'routine__exercises__exercise',
-            'routine__exercises__exercise__primary_muscle',
-            'completed_session__exercises__exercise',
-            'completed_session__exercises__exercise__primary_muscle',
-            'completed_session__exercises__sets',
-        ).order_by('day_number')
-
-        days_data = []
-        completed_days = 0
-        missed_days = 0
-        for d in days:
-            entry = ProgramDaySerializer(d).data
-            entry['completed_session'] = WorkoutSessionSerializer(d.completed_session).data if d.completed_session else None
-            days_data.append(entry)
-            if d.status == 'COMPLETED' and d.completed_session_id:
-                completed_days += 1
-            elif d.status == 'MISSED':
-                missed_days += 1
-
-        start_date = program.start_date
-        original_end = program.original_end_date or start_date + timedelta(days=program.duration_days - 1)
-        end_date = program.effective_end_date or original_end
-        today = timezone.localdate()
-        range_end = min(end_date, today)
-
-        weight_log = list(
-            WeightEntry.objects.filter(user=request.user, date__gte=start_date, date__lte=end_date)
-            .order_by('date')
-            .values('date', 'weight_kg', 'body_fat_pct', 'notes')
-        )
-        cardio_log = list(
-            CardioEntry.objects.filter(user=request.user, date__gte=start_date, date__lte=end_date)
-            .order_by('date')
-            .values('id', 'date', 'modality', 'duration_minutes', 'intensity', 'heart_rate', 'target_zone', 'completed')
-        )
-        measurements_log = list(
-            BodyMeasurement.objects.filter(user=request.user, date__gte=start_date, date__lte=end_date)
-            .order_by('date')
-            .values(
-                'date', 'neck_cm', 'shoulders_cm', 'chest_cm', 'waist_cm', 'hips_cm',
-                'arms_cm', 'biceps_left_cm', 'biceps_right_cm', 'forearms_cm',
-                'thighs_cm', 'thigh_left_cm', 'thigh_right_cm', 'calves_cm', 'calf_left_cm', 'calf_right_cm',
-            )
-        )
-
-        pacing = calculate_journey_pacing(request.user, program)
-
-        personal_records = [
-            {
-                'exercise': pr.exercise.name,
-                'primary_muscle': pr.exercise.primary_muscle.name if pr.exercise.primary_muscle else None,
-                'max_weight_kg': pr.max_weight_kg,
-                'reps': pr.reps,
-                'estimated_one_rep_max': pr.estimated_one_rep_max,
-                'achieved_at': str(pr.achieved_at),
-            }
-            for pr in PersonalRecord.objects.filter(
-                user=request.user, achieved_at__gte=start_date, achieved_at__lte=range_end
-            ).select_related('exercise', 'exercise__primary_muscle').order_by('-achieved_at')
-        ]
-
-        # All logged sessions in the journey window (including ones not tied to a program day)
-        all_sessions = list(
-            WorkoutSession.objects.filter(
-                user=request.user, started_at__date__gte=start_date, started_at__date__lte=end_date
-            ).prefetch_related('exercises__sets', 'exercises__exercise__primary_muscle').order_by('started_at')
-        )
-
-        aggregates = compute_session_aggregates(all_sessions, today)
-        total_volume_kg = aggregates['total_volume_kg']
-        total_sets = aggregates['total_sets']
-        total_training_minutes = aggregates['total_training_minutes']
-        avg_session_rpe = aggregates['avg_session_rpe']
-        best_session_data = aggregates['best_session']
-        muscle_breakdown = aggregates['muscle_breakdown']
-        volume_trend = aggregates['volume_trend']
-        weekly_frequency = aggregates['weekly_frequency']
-        exercise_stats = aggregates['exercise_stats']
-
-        # Fall back to the pacing engine's resolved baseline (nearest prior weigh-in, or
-        # profile weight) when the program itself was started without a start weight.
-        pacing_velocity = pacing.get('velocity') or {}
-        start_weight = program.start_weight_kg if program.start_weight_kg else pacing_velocity.get('start_weight')
-        current_weight = weight_log[-1]['weight_kg'] if weight_log else start_weight
-        weight_change = round(current_weight - start_weight, 2) if (current_weight is not None and start_weight is not None) else None
-
-        waist_readings = [m['waist_cm'] for m in measurements_log if m['waist_cm'] is not None]
-        start_waist = waist_readings[0] if waist_readings else None
-        current_waist = waist_readings[-1] if waist_readings else None
-        waist_change = round(current_waist - start_waist, 1) if (start_waist is not None and current_waist is not None) else None
-
-        # Nutrition adherence across the journey window
-        days_in_range = max(0, (range_end - start_date).days + 1)
-        nutrition_days = list(
-            NutritionDay.objects.filter(user=request.user, date__gte=start_date, date__lte=range_end)
-            .prefetch_related('meals')
-        )
-        # Judge the plan against the targets that applied when it ended, not today's.
-        macro_target = TargetTimeline(request.user).on(range_end)
-        nutrition_summary = None
-        if nutrition_days:
-            avg_calories = round(sum(nd.total_calories() for nd in nutrition_days) / len(nutrition_days))
-            avg_protein = round(sum(nd.total_protein() for nd in nutrition_days) / len(nutrition_days), 1)
-            nutrition_summary = {
-                'days_logged': len(nutrition_days),
-                'days_in_range': days_in_range,
-                'avg_calories': avg_calories,
-                'calories_target': macro_target.daily_calories,
-                'avg_protein_g': avg_protein,
-                'protein_target_g': macro_target.protein_g,
-            }
-
-        # Backend calculations for Plan History & Progress telemetry
-        start_bf = weight_log[0].get('body_fat_pct') if (weight_log and weight_log[0].get('body_fat_pct')) else None
-        current_bf = weight_log[-1].get('body_fat_pct') if (weight_log and weight_log[-1].get('body_fat_pct')) else None
-        fat_burned_kg = 0.0
-        if start_weight and current_weight:
-            if start_bf and current_bf:
-                start_fat_mass = start_weight * (start_bf / 100.0)
-                curr_fat_mass = current_weight * (current_bf / 100.0)
-                diff = start_fat_mass - curr_fat_mass
-                if diff > 0:
-                    fat_burned_kg = round(diff, 3)
-            elif weight_change and weight_change < 0:
-                fat_burned_kg = round(abs(weight_change) * 0.85, 3)
-
-        prescribed_count = completed_days + missed_days
-        consistency_pct = round((completed_days / max(1, prescribed_count)) * 100) if prescribed_count > 0 else 0
-        # Rest days are never prescribed workouts, so the denominator here is the
-        # plan's scheduled (non-rest) day count, not every calendar day in range.
-        scheduled_workout_count = plan_state['scheduled_workout_count']
-        completion_rate_pct = round((completed_days / max(1, scheduled_workout_count)) * 100)
-
-        # Today's nutrition status calculation
-        today_nd = NutritionDay.objects.filter(user=request.user, date=today).first()
-        today_cal = today_nd.total_calories() if today_nd else 0
-        target_cal = macro_target.daily_calories if macro_target else 2000
-        today_pct = round((today_cal / max(1, target_cal)) * 100) if today_cal > 0 else 0
-        today_meals_cnt = today_nd.meals.count() if (today_nd and today_nd.meals.exists()) else 0
-        nutrition_status = {
-            'consumed_calories': today_cal,
-            'target_calories': target_cal,
-            'percentage': today_pct,
-            'meals_logged': today_meals_cnt,
-            'label': f"{today_pct}% Cal / {today_meals_cnt} meals logged today" if today_meals_cnt > 0 else "No meals logged today",
-            'is_on_track': today_cal <= target_cal,
-        }
-
-        summary = {
-            'total_workouts': len(all_sessions),
-            'total_volume_kg': total_volume_kg,
-            'total_sets': total_sets,
-            'total_training_minutes': total_training_minutes,
-            'avg_session_rpe': avg_session_rpe,
-            'best_session': best_session_data,
-            'muscle_breakdown': muscle_breakdown,
-            'start_weight_kg': start_weight,
-            'current_weight_kg': current_weight,
-            'weight_change_kg': weight_change,
-            'fat_burned_kg': fat_burned_kg,
-            'consistency_pct': consistency_pct,
-            'completion_rate_pct': completion_rate_pct,
-            'nutrition_status': nutrition_status,
-            'weekly_frequency': weekly_frequency,
-            'exercise_stats': exercise_stats,
-            'start_waist_cm': start_waist,
-            'current_waist_cm': current_waist,
-            'waist_change_cm': waist_change,
-            'total_cardio_minutes': sum(c['duration_minutes'] for c in cardio_log if c['completed']),
-            'total_cardio_sessions': len(cardio_log),
-        }
-
-        return Response({
-            'program': {
-                'id': str(program.id),
-                'name': program.name,
-                'mode': program.mode,
-                'mode_label': dict(JourneyProgram.MODE_CHOICES).get(program.mode, program.mode),
-                'start_date': str(program.start_date),
-                'end_date': str(end_date),
-                'duration_days': program.duration_days,
-                'current_day': program.current_day,
-                # Calendar-based day count/remaining, consistent with start_date/end_date
-                # above. current_day is a status-driven pointer (see plan_state.py) and
-                # can drift from the calendar, so the UI's "Day X/Y" and "N days left"
-                # should be built from these fields, not current_day/duration_days.
-                'elapsed_calendar_days': plan_state['elapsed_calendar_days'],
-                'remaining_calendar_days': plan_state['remaining_calendar_days'],
-                # True count of prescribed (non-rest) workout days in the plan, for use
-                # as the denominator of "X / Y sessions" instead of duration_days.
-                'scheduled_workout_count': scheduled_workout_count,
-                'active': program.active,
-                'archived_at': program.archived_at.isoformat() if program.archived_at else None,
-                'start_weight_kg': program.start_weight_kg,
-                'target_weight_kg': program.target_weight_kg,
-                'target_weekly_rate_kg': program.target_weekly_rate_kg,
-                'target_cardio_minutes_early': program.target_cardio_minutes_early,
-                'target_cardio_minutes_later': program.target_cardio_minutes_later,
-                'focus_exercise_name': program.focus_exercise.name if program.focus_exercise else None,
-                'target_focus_1rm': program.target_focus_1rm,
-                'completed_days': completed_days,
-                'missed_days': missed_days,
-            },
-            'pacing': pacing,
-            'summary': summary,
-            'personal_records': personal_records,
-            'volume_trend': volume_trend,
-            'days': days_data,
-            'weight_log': weight_log,
-            'measurements_log': measurements_log,
-            'cardio_log': cardio_log,
-            'nutrition_summary': nutrition_summary,
-        })
-
-    @action(detail=False, methods=['post'], url_path='start-journey')
-    @transaction.atomic
-    def start_journey(self, request):
-        user = request.user
-        data = request.data or {}
-
-        mode = data.get('mode', 'CUT')
-        if mode not in dict(JourneyProgram.MODE_CHOICES):
-            mode = 'CUT'
-
-        blueprint = data.get('blueprint')
-
-        # Plan length comes from the member: either a day count or a target end date.
-        start_date = timezone.localdate()
-        raw_end_date = data.get('end_date')
-        try:
-            if raw_end_date:
-                duration_days = (date.fromisoformat(str(raw_end_date)) - start_date).days + 1
-            else:
-                duration_days = int(data.get('duration_days'))
-        except (ValueError, TypeError):
-            raise ValidationError('Provide duration_days or a valid end_date (YYYY-MM-DD).')
-        min_days, max_days = JourneyProgram.MIN_DURATION_DAYS, JourneyProgram.MAX_DURATION_DAYS
-        if not min_days <= duration_days <= max_days:
-            raise ValidationError(f'Plan length must be between {min_days} and {max_days} days (got {duration_days}).')
-
-        name = data.get('name')
-        if not name:
-            if blueprint == 'CUT_60':
-                name = '60-Day Recomp & Shred'
-            elif blueprint == 'BULK_90':
-                name = '90-Day Mass Architecture'
-            elif blueprint == 'FOCUS_30':
-                name = '30-Day Strength Peak'
-            elif blueprint == 'HABIT_21':
-                name = '21-Day Habit Lock-in'
-            else:
-                name = f"{duration_days}-Day {dict(JourneyProgram.MODE_CHOICES).get(mode, 'Fitness')} Journey"
-
-        # 1. Start weight resolution & precedence
-        raw_start_w = data.get('start_weight_kg')
-        start_weight_kg = resolve_start_weight(user, override_kg=raw_start_w, start_date=start_date)
-        if raw_start_w is not None and str(raw_start_w).strip() != '':
-            try:
-                if float(raw_start_w) > 0:
-                    WeightEntry.objects.update_or_create(
-                        user=user,
-                        date=start_date,
-                        defaults={'weight_kg': start_weight_kg}
-                    )
-            except (ValueError, TypeError):
-                pass
-
-        # Target weight & weekly rate
-        raw_target_w = data.get('target_weight_kg')
-        target_weight_kg = None
-        if raw_target_w is not None and str(raw_target_w).strip() != '':
-            try:
-                val = float(raw_target_w)
-                if val > 0:
-                    target_weight_kg = round(val, 2)
-            except (ValueError, TypeError):
-                pass
-
-        target_weekly_rate_kg = resolve_target_weekly_rate(
-            mode,
-            start_weight_kg=start_weight_kg,
-            target_weight_kg=target_weight_kg,
-            duration_days=duration_days,
-            explicit_rate_kg=data.get('target_weekly_rate_kg'),
-        )
-        if target_weight_kg is None:
-            target_weight_kg = resolve_target_weight(start_weight_kg, target_weekly_rate_kg, duration_days)
-
-        focus_exercise = None
-        focus_exercise_id = data.get('focus_exercise_id')
-        if focus_exercise_id:
-            focus_exercise = Exercise.objects.filter(id=focus_exercise_id).first()
-
-        target_focus_1rm = None
-        if data.get('target_focus_1rm'):
-            try:
-                target_focus_1rm = float(data.get('target_focus_1rm'))
-            except (ValueError, TypeError):
-                pass
-
-        # 2. Non-destructive archiving of existing active journeys
-        JourneyProgram.objects.filter(user=user, active=True).update(
-            active=False,
-            archived_at=timezone.now()
-        )
-
-        # 3. Create the new active JourneyProgram
-        new_program = JourneyProgram.objects.create(
-            user=user,
-            name=name,
-            mode=mode,
-            start_date=start_date,
-            duration_days=duration_days,
-            original_end_date=start_date + timedelta(days=duration_days - 1),
-            effective_end_date=start_date + timedelta(days=duration_days - 1),
-            current_day=1,
-            active=True,
-            start_weight_kg=start_weight_kg,
-            target_weight_kg=target_weight_kg,
-            target_weekly_rate_kg=target_weekly_rate_kg,
-            focus_exercise=focus_exercise,
-            target_focus_1rm=target_focus_1rm,
-            target_cardio_minutes_early=60 if mode == 'BULK' else (90 if mode == 'FOCUS' else 120),
-            target_cardio_minutes_later=75 if mode == 'BULK' else (105 if mode == 'FOCUS' else 150),
-        )
-
-        # 4. Schedule ProgramDay rows: if blueprint is specified or matches mode, generate canonical roadmap
-        from plans.models import Blueprint
-        from plans.services import plan_generator
-        bp_obj = None
-        if blueprint:
-            bp_slug = str(blueprint).lower().replace('_', '-')
-            bp_obj = Blueprint.objects.filter(models.Q(slug=bp_slug) | models.Q(mode__iexact=blueprint)).first()
-        if not bp_obj and mode:
-            bp_obj = Blueprint.objects.filter(mode=mode).first()
-
-        if bp_obj:
-            user_inputs = {
-                'mode': bp_obj.mode,
-                'duration_days': duration_days,
-                'current_weight_kg': start_weight_kg,
-                'goal_weight_kg': target_weight_kg,
-                'start_date': start_date,
-            }
-            roadmap = plan_generator.generate_roadmap(blueprint=bp_obj, user_inputs=user_inputs)
-            placeholder_routine, _ = Routine.objects.get_or_create(
-                user=user,
-                name=f"{new_program.name} Plan",
-                defaults={'description': 'Auto-generated for a guided plan.'}
-            )
-            program_days = []
-            for day_data in roadmap['days']:
-                program_days.append(ProgramDay(
-                    program=new_program,
-                    day_number=day_data['day_number'],
-                    scheduled_date=day_data['date'],
-                    routine=placeholder_routine,
-                    label=day_data['label'],
-                    is_optional=day_data['is_rest'],
-                    status='UPCOMING',
-                    workout_payload=day_data['workout'],
-                    meal_payload=roadmap.get('meal_template'),
-                    macro_targets=day_data.get('targets'),
-                    expected_weight_kg=day_data.get('expected_weight_kg'),
-                ))
-            ProgramDay.objects.bulk_create(program_days)
-        else:
-            user_gym_ids = GymMembership.objects.filter(user=user, status='ACTIVE').values_list('gym_id', flat=True)
-            available_routines = list(Routine.objects.filter(
-                models.Q(user=user) | models.Q(gym_id__in=user_gym_ids)
-            ).order_by('created_at').distinct())
-
-            if not available_routines:
-                default_r, _ = Routine.objects.get_or_create(
-                    user=user,
-                    name='Full Body Foundation',
-                    defaults={'description': 'Core strength and full body hypertrophy.'}
-                )
-                available_routines = [default_r]
-
-            num_routines = len(available_routines)
-            program_days = []
-            for d in range(1, duration_days + 1):
-                r = available_routines[(d - 1) % num_routines]
-                is_optional = ((d % 7) == 6)
-                is_rest = ((d % 7) == 0)
-                label = f"Day {d}: {r.name}"
-                if is_rest:
-                    label = f"Day {d}: Recovery & Active Rest"
-
-                program_days.append(ProgramDay(
-                    program=new_program,
-                    day_number=d,
-                    scheduled_date=start_date + timedelta(days=d - 1),
-                    routine=r,
-                    label=label,
-                    is_optional=is_optional or is_rest,
-                    status='UPCOMING'
-                ))
-
-            ProgramDay.objects.bulk_create(program_days)
-
-        # Recalibrate MacroTarget for the new plan mode (BULK vs CUT etc.)
-        rec = calculate_recommended_targets(user)
-        target = get_or_create_macro_target(user)
-        if rec.get('available'):
-            for field in ('daily_calories', 'protein_g', 'carbs_g', 'fat_g'):
-                setattr(target, field, rec[field])
-            target.save()
-        elif not target.daily_calories or not target.protein_g:
-            if mode == 'BULK':
-                target.daily_calories = 2700
-                target.protein_g = 160
-                target.carbs_g = 330
-                target.fat_g = 80
-            elif mode == 'CUT':
-                target.daily_calories = 2160
-                target.protein_g = 175
-                target.carbs_g = 220
-                target.fat_g = 60
-            elif mode == 'RECOMP':
-                target.daily_calories = 2250
-                target.protein_g = 170
-                target.carbs_g = 240
-                target.fat_g = 65
-            target.save()
-
-        pacing_data = calculate_journey_pacing(user, new_program)
-
-        return Response({
-            'message': f"Journey successfully started: {new_program.name}",
-            'program': {
-                'id': str(new_program.id),
-                'name': new_program.name,
-                'mode': new_program.mode,
-                'mode_label': dict(JourneyProgram.MODE_CHOICES).get(new_program.mode, new_program.mode),
-                'start_date': str(new_program.start_date),
-                'duration_days': new_program.duration_days,
-                'current_day': 1,
-                'start_weight_kg': new_program.start_weight_kg,
-                'target_weight_kg': new_program.target_weight_kg,
-                'target_weekly_rate_kg': new_program.target_weekly_rate_kg,
-            },
-            'pacing': pacing_data,
-        }, status=status.HTTP_201_CREATED)
+        return Response(build_journey_detail(request.user, program, {'request': request}))
 
 class RoutineViewSet(viewsets.ModelViewSet):
     serializer_class = RoutineSerializer
@@ -1069,6 +627,8 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
         ).select_related('routine', 'client', 'trainer', 'gym').order_by('-scheduled_date')
 
     def _can_manage(self, assignment):
+        if assignment.gym_id is None:
+            return assignment.trainer_id == self.request.user.id
         return GymMembership.objects.filter(
             user=self.request.user, gym_id=assignment.gym_id,
             role__in=('OWNER', 'TRAINER'), status='ACTIVE'
@@ -1115,12 +675,13 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
         assigned.save()
 
         # Notify member
+        routine_label = assigned.routine.name if assigned.routine else 'Assigned workout'
         Notification.objects.create(
             recipient=assigned.client,
             actor=request.user,
             gym=assigned.gym,
             verb='FEEDBACK_POSTED',
-            message=f"Coach {request.user.get_full_name() or request.user.email} left feedback on your workout: {assigned.routine.name}",
+            message=f"Coach {request.user.get_full_name() or request.user.email} left feedback on your workout: {routine_label}",
             target_type='AssignedWorkout',
             target_id=str(assigned.id)
         )
@@ -1131,7 +692,7 @@ class AssignedWorkoutViewSet(viewsets.ModelViewSet):
             action='FEEDBACK_POSTED',
             resource_type='AssignedWorkout',
             resource_id=str(assigned.id),
-            details={'client': assigned.client.email, 'routine': assigned.routine.name}
+            details={'client': assigned.client.email, 'routine': routine_label}
         )
 
         return Response(AssignedWorkoutSerializer(assigned).data)
@@ -1183,7 +744,7 @@ class CalorieBurnHistoryView(APIView):
         )
         by_day = {}
         for s in sessions:
-            d = s.started_at.date()
+            d = timezone.localtime(s.started_at).date()
             entry = by_day.setdefault(d, {'calories_burned': 0, 'session_count': 0, 'duration_seconds': 0, 'cardio_entry_count': 0})
             entry['calories_burned'] += s.total_calories() or 0
             entry['session_count'] += 1

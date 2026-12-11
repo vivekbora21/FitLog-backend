@@ -47,7 +47,7 @@ class ExerciseViewSet(viewsets.ModelViewSet):
         if equipment:
             qs = qs.filter(equipment__slug=equipment)
 
-        return qs.select_related('primary_muscle', 'equipment', 'gym').distinct()
+        return qs.select_related('primary_muscle', 'equipment', 'gym').prefetch_related('secondary_muscles').distinct()
 
     def perform_create(self, serializer):
         name = serializer.validated_data['name'].strip()
