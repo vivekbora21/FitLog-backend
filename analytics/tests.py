@@ -453,3 +453,88 @@ class EngineBackedPacingDispatchTests(TestCase):
         self.assertEqual(pacing['engine_version'], "1.0.0")
         self.assertEqual(pacing['precision'], "maintenance")
         self.assertEqual(pacing['velocity']['target_weekly_rate'], 0.0)
+
+
+class DashboardAnalyticsPayloadTests(TestCase):
+    def setUp(self):
+        from exercises.models import MuscleGroup, EquipmentType, Exercise
+        from workouts.models import WorkoutExercise, WorkoutSet
+        from django.utils import timezone as dj_timezone
+
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="dash_analytics@example.com",
+            username="dash_analytics",
+            password="testpassword123",
+        )
+        self.client.force_authenticate(user=self.user)
+
+        chest = MuscleGroup.objects.create(name="Chest", slug="chest")
+        barbell = EquipmentType.objects.create(name="Barbell", slug="barbell")
+        self.bench = Exercise.objects.create(
+            name="Barbell Bench Press",
+            slug="barbell-bench-press",
+            primary_muscle=chest,
+            equipment=barbell,
+        )
+
+        today = dj_timezone.localdate()
+        # Session in previous 4w window (35 days ago): 80kg x 5
+        prev_dt = dj_timezone.make_aware(datetime.combine(today - timedelta(days=35), time(9, 0)))
+        s_prev = WorkoutSession.objects.create(user=self.user, title="Prev Chest", started_at=prev_dt, completed_at=prev_dt)
+        we_prev = WorkoutExercise.objects.create(session=s_prev, exercise=self.bench, order=1)
+        WorkoutSet.objects.create(workout_exercise=we_prev, set_number=1, set_type="NORMAL", weight_kg=80, reps=5, completed=True)
+
+        # Session in current 4w window (2 days ago): 90kg x 5 + 1 warmup set (warmup ignored)
+        curr_dt = dj_timezone.make_aware(datetime.combine(today - timedelta(days=2), time(9, 0)))
+        s_curr = WorkoutSession.objects.create(user=self.user, title="Curr Chest", started_at=curr_dt, completed_at=curr_dt)
+        we_curr = WorkoutExercise.objects.create(session=s_curr, exercise=self.bench, order=1)
+        WorkoutSet.objects.create(workout_exercise=we_curr, set_number=1, set_type="WARMUP", weight_kg=40, reps=10, completed=True)
+        WorkoutSet.objects.create(workout_exercise=we_curr, set_number=2, set_type="NORMAL", weight_kg=90, reps=5, completed=True)
+
+        WeightEntry.objects.create(user=self.user, date=today - timedelta(days=2), weight_kg=80.0)
+        WeightEntry.objects.create(user=self.user, date=today, weight_kg=79.0)
+
+        nd = NutritionDay.objects.create(user=self.user, date=today, water_consumed_ml=2000)
+        MealEntry.objects.create(
+            nutrition_day=nd, meal_type="LUNCH", name="Chicken Rice",
+            calories=650, protein_g=55, carbs_g=70, fat_g=14,
+        )
+
+    def test_dashboard_returns_strength_muscle_weekly_snapshots_and_extended_trends(self):
+        res = self.client.get('/api/analytics/dashboard/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        data = res.json()
+
+        # Strength progression 4w vs prev 4w
+        sp = data['strength_progression']
+        self.assertIn('4w', sp)
+        self.assertIn('8w', sp)
+        self.assertIn('12w', sp)
+        bench_4w = sp['4w'][0]
+        self.assertEqual(bench_4w['exercise'], 'Barbell Bench Press')
+        self.assertEqual(bench_4w['curr_max_weight'], 90.0)
+        self.assertEqual(bench_4w['prev_max_weight'], 80.0)
+
+        # Muscle breakdown (excludes warmup)
+        mb = data['muscle_breakdown_30d']
+        self.assertEqual(len(mb), 1)
+        self.assertEqual(mb[0]['muscle'], 'Chest')
+        self.assertEqual(mb[0]['sets'], 1)
+
+        # Weekly snapshots (current + 3 prior weeks)
+        snaps = data['weekly_snapshots']
+        self.assertEqual(len(snaps), 4)
+        self.assertTrue(snaps[0]['is_current'])
+        self.assertEqual(snaps[0]['week_offset'], 0)
+        self.assertEqual(snaps[0]['calories']['actual'], 650)
+
+        # Weight rolling avg & nutrition carbs/fat
+        w_trend = data['trends']['weight']
+        self.assertEqual(len(w_trend), 2)
+        self.assertEqual(w_trend[-1]['rolling_avg_7d'], 79.5)
+        n_trend = data['trends']['nutrition']
+        self.assertEqual(len(n_trend), 30)
+        self.assertEqual(n_trend[-1]['carbs'], 70)
+        self.assertEqual(n_trend[-1]['fat'], 14)
+

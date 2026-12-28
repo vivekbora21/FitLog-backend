@@ -16,7 +16,8 @@ from django.db.models import ProtectedError
 from django.utils import timezone
 from .models import User, UserProfile, PasswordResetCode
 from core.exceptions import Conflict
-from rest_framework.exceptions import ValidationError
+from core.models import PlatformSettings
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from .serializers import (
     UserSerializer,
     RegisterSerializer,
@@ -33,6 +34,9 @@ class RegisterView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        platform_settings = PlatformSettings.objects.first()
+        if platform_settings and not platform_settings.allow_registrations:
+            raise PermissionDenied('New account registrations are currently disabled by the platform administrator.')
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()

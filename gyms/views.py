@@ -1,14 +1,26 @@
+from datetime import date, timedelta
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Count, Prefetch, Q
+from django.utils import timezone
 from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 from django.utils.text import slugify
-from .models import Gym, GymBranch, GymOpeningHours, GymHoliday
-from .serializers import GymSerializer, GymDirectorySerializer, GymBranchWriteSerializer, GymOpeningHoursSerializer, GymHolidaySerializer
-from memberships.models import GymMembership
-from memberships.permissions import require_active_gym_owner
+from .models import (
+    Gym, GymBranch, GymOpeningHours, GymHoliday,
+    GymMembershipPlan, GymCheckIn,
+)
+from .serializers import (
+    GymSerializer, GymDirectorySerializer, GymBranchWriteSerializer,
+    GymOpeningHoursSerializer, GymHolidaySerializer,
+    GymMembershipPlanSerializer, GymCheckInSerializer,
+)
+from memberships.models import GymMembership, TrainerClientAssignment, GymInvitation, GymJoinRequest
+from memberships.permissions import require_active_gym_owner, is_active_gym_staff
+from workouts.models import WorkoutSession, AssignedWorkout
 from core.models import AuditLog
 from users.models import Role
 from users.services import sync_platform_role
@@ -37,7 +49,7 @@ class GymViewSet(viewsets.ModelViewSet):
             # distinct=True avoids inflation from the memberships__user/status
             # join already present in the filter() above.
             active_members_count=Count('memberships', filter=Q(memberships__status='ACTIVE'), distinct=True)
-        )
+        ).order_by('name', 'created_at')
 
     def perform_create(self, serializer):
         name = serializer.validated_data.get('name')
@@ -98,9 +110,190 @@ class GymViewSet(viewsets.ModelViewSet):
 
     def perform_destroy(self, instance):
         _require_active_owner(self.request.user, instance)
-        owner = self.request.user
+        affected_user_ids = list(
+            GymMembership.objects.filter(
+                gym=instance, role__in=['OWNER', 'TRAINER']
+            ).values_list('user_id', flat=True).distinct()
+        )
         instance.delete()
-        sync_platform_role(owner)
+        User = get_user_model()
+        for affected_user in User.objects.filter(id__in=affected_user_ids).select_related('role'):
+            sync_platform_role(affected_user)
+
+    @action(detail=True, methods=['get'], url_path='analytics')
+    def analytics(self, request, pk=None):
+        gym = self.get_object()
+        if not is_active_gym_staff(request.user, gym):
+            raise PermissionDenied('Only active gym owners or trainers can view gym analytics.')
+
+        try:
+            days = int(request.query_params.get('days', 30))
+        except (TypeError, ValueError):
+            days = 30
+        if days not in (7, 30, 90):
+            days = 30
+
+        now = timezone.now()
+        today = timezone.localdate()
+        period_start = now - timedelta(days=days)
+
+        memberships_qs = GymMembership.objects.filter(gym=gym).select_related('user', 'membership_plan')
+        member_rows = memberships_qs.filter(role='MEMBER')
+        trainer_rows = memberships_qs.filter(role='TRAINER')
+
+        active_members = member_rows.filter(status='ACTIVE').count()
+        suspended_members = member_rows.filter(status='SUSPENDED').count()
+        removed_members = member_rows.filter(status='REMOVED').count()
+        active_trainers = trainer_rows.filter(status='ACTIVE').count()
+        pending_invitations = GymInvitation.objects.filter(gym=gym, status='PENDING').count()
+        pending_join_requests = GymJoinRequest.objects.filter(gym=gym, status='PENDING').count()
+        new_members_in_period = member_rows.filter(created_at__gte=period_start).count()
+
+        total_checkins_today = GymCheckIn.objects.filter(gym=gym, checked_in_at__date=today).count()
+        currently_checked_in = GymCheckIn.objects.filter(
+            gym=gym, checked_in_at__date=today, checked_out_at__isnull=True
+        ).count()
+        checkins_in_period = GymCheckIn.objects.filter(gym=gym, checked_in_at__gte=period_start).count()
+
+        active_member_user_ids = list(member_rows.filter(status='ACTIVE').values_list('user_id', flat=True))
+        workouts_completed_in_period = WorkoutSession.objects.filter(
+            Q(gym=gym) | Q(user_id__in=active_member_user_ids),
+            started_at__gte=period_start,
+            completed_at__isnull=False,
+        ).distinct().count()
+
+        assigned_in_period = AssignedWorkout.objects.filter(gym=gym, created_at__gte=period_start)
+        assigned_total = assigned_in_period.count()
+        assigned_completed = assigned_in_period.filter(status='COMPLETED').count()
+        assigned_completion_rate = round((assigned_completed / assigned_total) * 100) if assigned_total > 0 else 0
+
+        total_historical_members = active_members + suspended_members + removed_members
+        member_retention_rate = round((active_members / total_historical_members) * 100) if total_historical_members > 0 else 100
+
+        # Plan mix & estimated monthly recurring revenue from assigned gym plans
+        active_members_with_plans = member_rows.filter(status='ACTIVE', membership_plan__isnull=False)
+        estimated_monthly_revenue_inr = sum(
+            m.membership_plan.price_inr for m in active_members_with_plans if m.membership_plan
+        )
+        plans = GymMembershipPlan.objects.filter(gym=gym).annotate(
+            active_members_count=Count(
+                'memberships',
+                filter=Q(memberships__status='ACTIVE', memberships__role='MEMBER'),
+                distinct=True,
+            )
+        ).order_by('price_inr', 'name')
+
+        plan_mix = [
+            {
+                'plan_id': str(plan.id),
+                'plan': plan.name,
+                'count': plan.active_members_count,
+                'price_inr': plan.price_inr,
+                'monthly_revenue_inr': plan.active_members_count * plan.price_inr,
+            }
+            for plan in plans
+        ]
+        unassigned_plan_count = member_rows.filter(status='ACTIVE', membership_plan__isnull=True).count()
+        if unassigned_plan_count > 0 or not plan_mix:
+            plan_mix.append({
+                'plan_id': None,
+                'plan': 'Unassigned',
+                'count': unassigned_plan_count,
+                'price_inr': 0,
+                'monthly_revenue_inr': 0,
+            })
+
+        # Time-bucketed member growth series
+        buckets = 7 if days == 7 else (5 if days == 30 else 6)
+        step_days = max(1, days // buckets)
+        member_growth = []
+        created_dates = list(member_rows.values_list('created_at', flat=True))
+        for i in range(buckets - 1, -1, -1):
+            bucket_end_date = today - timedelta(days=i * step_days)
+            cumulative_count = sum(1 for dt in created_dates if timezone.localtime(dt).date() <= bucket_end_date)
+            label = bucket_end_date.strftime('%b %d')
+            member_growth.append({'month': label, 'members': cumulative_count})
+
+        # 7-day weekly activity (last 7 days by weekday)
+        weekly_activity = []
+        recent_sessions = list(
+            WorkoutSession.objects.filter(
+                Q(gym=gym) | Q(user_id__in=active_member_user_ids),
+                started_at__date__gte=today - timedelta(days=6),
+            ).distinct().values_list('started_at', 'completed_at')
+        )
+        recent_checkins = list(
+            GymCheckIn.objects.filter(
+                gym=gym,
+                checked_in_at__date__gte=today - timedelta(days=6),
+            ).values_list('checked_in_at', flat=True)
+        )
+        for offset in range(6, -1, -1):
+            d = today - timedelta(days=offset)
+            day_sessions = [s for s in recent_sessions if timezone.localtime(s[0]).date() == d]
+            completed_count = sum(1 for s in day_sessions if s[1] is not None)
+            day_checkins = sum(1 for c in recent_checkins if timezone.localtime(c).date() == d)
+            weekly_activity.append({
+                'day': d.strftime('%a'),
+                'date': d.isoformat(),
+                'completed': completed_count,
+                'scheduled': len(day_sessions),
+                'checkins': day_checkins,
+            })
+
+        # Real trainer utilization
+        active_assignments = TrainerClientAssignment.objects.filter(
+            trainer_membership__gym=gym,
+            is_active=True,
+        ).values('trainer_membership_id').annotate(clients=Count('id'))
+        clients_by_trainer = {row['trainer_membership_id']: row['clients'] for row in active_assignments}
+        trainer_utilization = []
+        for t in trainer_rows.order_by('created_at'):
+            u = t.user
+            name = u.get_full_name() or u.email
+            t_assigned = AssignedWorkout.objects.filter(gym=gym, trainer=u, created_at__gte=period_start)
+            t_total = t_assigned.count()
+            t_done = t_assigned.filter(status='COMPLETED').count()
+            trainer_utilization.append({
+                'id': str(t.id),
+                'name': name,
+                'status': t.status,
+                'active_clients': clients_by_trainer.get(t.id, 0),
+                'assigned_workouts': t_total,
+                'completed_workouts': t_done,
+            })
+
+        return Response({
+            'days': days,
+            'kpi': {
+                'active_members': active_members,
+                'suspended_members': suspended_members,
+                'removed_members': removed_members,
+                'total_trainers': trainer_rows.count(),
+                'active_trainers': active_trainers,
+                'pending_invitations': pending_invitations,
+                'pending_join_requests': pending_join_requests,
+                'todays_checkins': total_checkins_today,
+                'currently_checked_in': currently_checked_in,
+                'checkins_in_period': checkins_in_period,
+                'new_members_in_period': new_members_in_period,
+                'workouts_completed_in_period': workouts_completed_in_period,
+                'assigned_completion_rate': assigned_completion_rate,
+                'estimated_monthly_revenue_inr': estimated_monthly_revenue_inr,
+                'plans_assigned_count': active_members_with_plans.count(),
+                'member_retention_rate': member_retention_rate,
+            },
+            'member_growth': member_growth,
+            'membership_status': [
+                {'label': 'Active', 'count': active_members},
+                {'label': 'Suspended', 'count': suspended_members},
+                {'label': 'Removed', 'count': removed_members},
+                {'label': 'Pending Requests', 'count': pending_join_requests},
+            ],
+            'weekly_activity': weekly_activity,
+            'plan_mix': plan_mix,
+            'trainer_utilization': trainer_utilization,
+        })
 
     @action(detail=True, methods=['get', 'put'], url_path='opening-hours')
     def opening_hours(self, request, pk=None):
@@ -165,7 +358,7 @@ class GymBranchViewSet(viewsets.ModelViewSet):
         gym_id = self.request.query_params.get('gym_id')
         if gym_id:
             qs = qs.filter(gym_id=gym_id)
-        return qs
+        return qs.order_by('-is_main', 'name', 'created_at')
 
     def perform_create(self, serializer):
         gym = serializer.validated_data.get('gym')
@@ -174,6 +367,7 @@ class GymBranchViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         _require_active_owner(self.request.user, serializer.instance.gym)
+        serializer.validated_data.pop('gym', None)
         serializer.save()
 
     def perform_destroy(self, instance):
@@ -203,7 +397,7 @@ class GymHolidayViewSet(viewsets.ModelViewSet):
         gym_id = self.request.query_params.get('gym_id')
         if gym_id:
             qs = qs.filter(gym_id=gym_id)
-        return qs
+        return qs.order_by('date')
 
     def perform_create(self, serializer):
         gym = serializer.validated_data.get('gym')
@@ -212,8 +406,105 @@ class GymHolidayViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         _require_active_owner(self.request.user, serializer.instance.gym)
+        serializer.validated_data.pop('gym', None)
         serializer.save()
 
     def perform_destroy(self, instance):
         _require_active_owner(self.request.user, instance.gym)
         instance.delete()
+
+
+class GymPlanViewSet(viewsets.ModelViewSet):
+    serializer_class = GymMembershipPlanSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        qs = GymMembershipPlan.objects.filter(
+            gym__memberships__user=self.request.user,
+            gym__memberships__status='ACTIVE',
+        ).distinct().annotate(
+            active_members_count=Count(
+                'memberships',
+                filter=Q(memberships__status='ACTIVE', memberships__role='MEMBER'),
+                distinct=True,
+            )
+        ).order_by('price_inr', 'name')
+        gym_id = self.request.query_params.get('gym_id')
+        if gym_id:
+            qs = qs.filter(gym_id=gym_id)
+        return qs
+
+    def perform_create(self, serializer):
+        gym = serializer.validated_data.get('gym')
+        _require_active_owner(self.request.user, gym)
+        plan = serializer.save()
+        AuditLog.objects.create(
+            actor=self.request.user,
+            gym=plan.gym,
+            action='PLAN_CREATED',
+            resource_type='GymMembershipPlan',
+            resource_id=str(plan.id),
+            details={'name': plan.name, 'price_inr': plan.price_inr},
+        )
+
+    def perform_update(self, serializer):
+        _require_active_owner(self.request.user, serializer.instance.gym)
+        serializer.validated_data.pop('gym', None)
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        _require_active_owner(self.request.user, instance.gym)
+        instance.delete()
+
+
+class GymCheckInViewSet(viewsets.ModelViewSet):
+    serializer_class = GymCheckInSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    http_method_names = ['get', 'post', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        user = self.request.user
+        gym_id = self.request.query_params.get('gym_id')
+        membership_id = self.request.query_params.get('membership_id')
+        date_str = self.request.query_params.get('date')
+
+        staff_gym_ids = GymMembership.objects.filter(
+            user=user, role__in=['OWNER', 'TRAINER'], status='ACTIVE'
+        ).values_list('gym_id', flat=True)
+
+        qs = GymCheckIn.objects.filter(
+            Q(gym_id__in=staff_gym_ids) | Q(membership__user=user)
+        ).select_related('membership__user', 'branch', 'recorded_by', 'gym').distinct()
+
+        if gym_id:
+            qs = qs.filter(gym_id=gym_id)
+        if membership_id:
+            qs = qs.filter(membership_id=membership_id)
+        if date_str:
+            try:
+                target_date = date.fromisoformat(date_str)
+                qs = qs.filter(checked_in_at__date=target_date)
+            except ValueError:
+                pass
+        return qs.order_by('-checked_in_at')
+
+    def perform_create(self, serializer):
+        gym = serializer.validated_data.get('gym')
+        if not is_active_gym_staff(self.request.user, gym):
+            raise PermissionDenied('Only active gym owners or trainers can log check-ins.')
+        branch = serializer.validated_data.get('branch') or serializer.validated_data['membership'].branch
+        serializer.save(recorded_by=self.request.user, branch=branch)
+
+    def perform_destroy(self, instance):
+        _require_active_owner(self.request.user, instance.gym)
+        instance.delete()
+
+    @action(detail=True, methods=['post'])
+    def checkout(self, request, pk=None):
+        checkin = get_object_or_404(GymCheckIn, pk=pk)
+        if not is_active_gym_staff(request.user, checkin.gym):
+            raise PermissionDenied('Only active gym owners or trainers can check out members.')
+        if checkin.checked_out_at is None:
+            checkin.checked_out_at = timezone.now()
+            checkin.save(update_fields=['checked_out_at', 'updated_at'])
+        return Response(GymCheckInSerializer(checkin).data)

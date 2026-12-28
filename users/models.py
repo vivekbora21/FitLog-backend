@@ -34,6 +34,9 @@ class User(AbstractUser):
     phone = models.CharField(max_length=30, blank=True, default='')
     avatar_url = models.URLField(max_length=500, blank=True, null=True)
     role = models.ForeignKey(Role, on_delete=models.PROTECT, related_name='users', null=True, blank=True)
+    # Null = auto-derived from active memberships / programs / superuser status.
+    # True/False = explicit Super Admin personal premium override.
+    personal_premium_override = models.BooleanField(null=True, blank=True, default=None)
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['username', 'first_name', 'last_name']

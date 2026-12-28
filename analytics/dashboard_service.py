@@ -1,8 +1,10 @@
 """Service layer for aggregating member dashboard metrics, trends, and calendar state."""
+from collections import Counter
 from datetime import timedelta
+from statistics import mean
 from django.utils import timezone
 
-from workouts.models import WorkoutSession, AssignedWorkout, CardioEntry, JourneyProgram
+from workouts.models import WorkoutSession, WorkoutSet, AssignedWorkout, CardioEntry, JourneyProgram
 from workouts.plan_state import reconcile_plan
 from nutrition.defaults import DEFAULT_MACRO_TARGETS
 from nutrition.models import NutritionDay
@@ -13,7 +15,240 @@ from nutrition.targets import (
 from progress.models import PersonalRecord, WeightEntry, BodyMeasurement, DailyLog
 from .pacing import calculate_journey_pacing, calculate_rolling_average, calculate_resilience_streak
 from .weekly_health import build_weekly_health
-from .weekly_review import build_weekly_review
+from .weekly_review import build_weekly_review, load_window_logs, window_averages
+
+
+def _pct(actual, target):
+    if actual is None or not target:
+        return 0.0
+    return min(100.0, round((actual / max(1, target)) * 100.0, 1))
+
+
+def _build_strength_progression(user, today):
+    """Compare current 4w/8w/12w lift performance against the immediately preceding window."""
+    lookback_start = today - timedelta(days=167)
+    sets_qs = (
+        WorkoutSet.objects
+        .filter(
+            workout_exercise__session__user=user,
+            workout_exercise__session__started_at__date__gte=lookback_start,
+            workout_exercise__session__started_at__date__lte=today,
+            completed=True,
+            weight_kg__gt=0,
+            reps__gt=0,
+        )
+        .exclude(set_type='WARMUP')
+        .values_list(
+            'workout_exercise__exercise_id',
+            'workout_exercise__exercise__name',
+            'workout_exercise__exercise__primary_muscle__name',
+            'workout_exercise__session__started_at',
+            'weight_kg',
+            'reps',
+        )
+    )
+    set_rows = []
+    for ex_id, ex_name, muscle_name, started_at, weight, reps in sets_qs:
+        s_date = timezone.localtime(started_at).date() if timezone.is_aware(started_at) else started_at.date()
+        e1rm = PersonalRecord.calculate_epley_1rm(float(weight), int(reps))
+        set_rows.append((
+            str(ex_id),
+            ex_name,
+            muscle_name or 'Full Body',
+            s_date,
+            float(weight),
+            e1rm,
+            float(weight) * int(reps),
+        ))
+
+    pr_dates_by_ex = {}
+    for pr in PersonalRecord.objects.filter(user=user, achieved_at__gte=lookback_start).values_list('exercise_id', 'achieved_at'):
+        ex_key = str(pr[0])
+        pr_date = pr[1]
+        if hasattr(pr_date, 'date'):
+            pr_date = timezone.localtime(pr_date).date() if timezone.is_aware(pr_date) else pr_date.date()
+        if ex_key not in pr_dates_by_ex or pr_date > pr_dates_by_ex[ex_key]:
+            pr_dates_by_ex[ex_key] = pr_date
+
+    windows = {}
+    for key, days in (('4w', 28), ('8w', 56), ('12w', 84)):
+        curr_start = today - timedelta(days=days - 1)
+        prev_start = curr_start - timedelta(days=days)
+        prev_end = curr_start - timedelta(days=1)
+
+        agg = {}
+        for ex_id, ex_name, muscle, s_date, wt, e1rm, vol in set_rows:
+            if s_date < prev_start or s_date > today:
+                continue
+            bucket = agg.setdefault(ex_id, {
+                'exercise': ex_name,
+                'muscle': muscle,
+                'curr_max': 0.0,
+                'prev_max': 0.0,
+                'curr_e1rm': 0.0,
+                'prev_e1rm': 0.0,
+                'curr_vol': 0.0,
+                'prev_vol': 0.0,
+                'curr_sets': 0,
+                'prev_sets': 0,
+            })
+            if curr_start <= s_date <= today:
+                bucket['curr_max'] = max(bucket['curr_max'], wt)
+                bucket['curr_e1rm'] = max(bucket['curr_e1rm'], e1rm)
+                bucket['curr_vol'] += vol
+                bucket['curr_sets'] += 1
+            elif prev_start <= s_date <= prev_end:
+                bucket['prev_max'] = max(bucket['prev_max'], wt)
+                bucket['prev_e1rm'] = max(bucket['prev_e1rm'], e1rm)
+                bucket['prev_vol'] += vol
+                bucket['prev_sets'] += 1
+
+        # Attach PR flag and sort by training frequency then load
+        items = []
+        for ex_id, v in agg.items():
+            if v['curr_sets'] == 0:
+                continue
+            pr_d = pr_dates_by_ex.get(ex_id)
+            items.append({
+                'exercise': v['exercise'],
+                'muscle': v['muscle'],
+                'curr_max_weight': round(v['curr_max'], 1),
+                'prev_max_weight': round(v['prev_max'], 1) if v['prev_sets'] > 0 else None,
+                'curr_e1rm': round(v['curr_e1rm'], 1),
+                'prev_e1rm': round(v['prev_e1rm'], 1) if v['prev_sets'] > 0 else None,
+                'curr_volume': round(v['curr_vol'], 0),
+                'prev_volume': round(v['prev_vol'], 0) if v['prev_sets'] > 0 else None,
+                'curr_sets': v['curr_sets'],
+                'is_pr': bool(pr_d and pr_d >= curr_start),
+            })
+        items.sort(key=lambda x: (x['curr_sets'], x['curr_e1rm']), reverse=True)
+        windows[key] = items[:6]
+    return windows
+
+
+def _build_muscle_breakdown_30d(cal_sessions, today):
+    """Completed working sets and volume per primary muscle over the last 30 days."""
+    cutoff = today - timedelta(days=29)
+    sets_counter = Counter()
+    vol_counter = Counter()
+    for s in cal_sessions:
+        s_date = timezone.localtime(s.started_at).date()
+        if s_date < cutoff or s_date > today:
+            continue
+        for we in s.exercises.all():
+            muscle = we.exercise.primary_muscle.name if we.exercise and we.exercise.primary_muscle else 'Full Body'
+            for st in we.sets.all():
+                if not st.completed or st.set_type == 'WARMUP':
+                    continue
+                sets_counter[muscle] += 1
+                vol_counter[muscle] += float(st.weight_kg or 0) * int(st.reps or 0)
+
+    total_sets = sum(sets_counter.values())
+    if total_sets == 0:
+        return []
+    return [
+        {
+            'muscle': muscle,
+            'sets': count,
+            'volume_kg': round(vol_counter[muscle], 1),
+            'percent': round((count / total_sets) * 100),
+        }
+        for muscle, count in sets_counter.most_common(8)
+    ]
+
+
+def _build_weekly_snapshots(user, today, timeline, program, all_sessions, all_cardio):
+    """Build current + 3 prior calendar week adherence snapshots for WeeklyTargetsCard."""
+    base_monday = today - timedelta(days=today.weekday())
+    earliest_start = base_monday - timedelta(days=21)
+    logs = load_window_logs(user, earliest_start, today)
+
+    snapshots = []
+    for offset in (0, -1, -2, -3):
+        w_start = base_monday + timedelta(days=offset * 7)
+        w_end = w_start + timedelta(days=6)
+        effective_end = min(w_end, today)
+        wk_targets = timeline.on(effective_end)
+        wk_workouts_target = resolve_weekly_workouts(wk_targets, program)
+        wk_cardio_target = weekly_cardio_target(wk_targets, program)
+        wk_burn_target = weekly_calories_burned_target(wk_targets)
+        wk_water_target = wk_targets.water_ml or DEFAULT_MACRO_TARGETS['water_ml']
+
+        avgs = window_averages(logs, w_start, effective_end)
+        wk_sessions = [
+            s for s in all_sessions
+            if w_start <= timezone.localtime(s.started_at).date() <= effective_end
+        ]
+        workouts_done = len(wk_sessions)
+        cardio_mins = avgs['cardio_minutes']
+        burn_kcal = sum(s.total_calories() or 0 for s in wk_sessions) + sum(
+            c.calories or 0
+            for c in all_cardio
+            if w_start <= c.date <= effective_end and c.session_id is None
+        )
+
+        water_vals = [
+            nd.water_consumed_ml
+            for nd in logs['nutrition']
+            if w_start <= nd.date <= effective_end and (nd.water_consumed_ml or 0) > 0
+        ]
+        avg_water = round(mean(water_vals)) if water_vals else None
+
+        prefix = 'This Week' if offset == 0 else ('Last Week' if offset == -1 else f'{abs(offset)}w Ago')
+        snapshots.append({
+            'week_offset': offset,
+            'label': f"{prefix} · {w_start.strftime('%b %d')} – {w_end.strftime('%b %d')}",
+            'start': w_start.isoformat(),
+            'end': w_end.isoformat(),
+            'is_current': offset == 0,
+            'workouts': {
+                'actual': workouts_done,
+                'target': wk_workouts_target,
+                'percent': _pct(workouts_done, wk_workouts_target),
+            },
+            'cardio': {
+                'actual': cardio_mins,
+                'target': wk_cardio_target,
+                'percent': _pct(cardio_mins, wk_cardio_target),
+            },
+            'calories_burned': {
+                'actual': burn_kcal,
+                'target': wk_burn_target,
+                'percent': _pct(burn_kcal, wk_burn_target),
+            },
+            'calories': {
+                'actual': avgs['avg_calories'],
+                'target': wk_targets.daily_calories,
+                'percent': _pct(avgs['avg_calories'], wk_targets.daily_calories),
+                'is_daily_avg': True,
+            },
+            'protein': {
+                'actual': avgs['avg_protein'],
+                'target': wk_targets.protein_g,
+                'percent': _pct(avgs['avg_protein'], wk_targets.protein_g),
+                'is_daily_avg': True,
+            },
+            'water': {
+                'actual': avg_water,
+                'target': wk_water_target,
+                'percent': _pct(avg_water, wk_water_target),
+                'is_daily_avg': True,
+            },
+            'steps': {
+                'actual': avgs['avg_steps'],
+                'target': wk_targets.daily_steps,
+                'percent': _pct(avgs['avg_steps'], wk_targets.daily_steps),
+                'is_daily_avg': True,
+            },
+            'sleep': {
+                'actual': avgs['avg_sleep'],
+                'target': wk_targets.sleep_hours,
+                'percent': _pct(avgs['avg_sleep'], wk_targets.sleep_hours),
+                'is_daily_avg': True,
+            },
+        })
+    return snapshots
+
 
 
 def build_dashboard_stats(user):
@@ -24,6 +259,7 @@ def build_dashboard_stats(user):
     cal_start = ninety_days_ago
     cal_end = today + timedelta(days=14)
     last_7_days = [today - timedelta(days=i) for i in range(6, -1, -1)]
+    last_30_days = [today - timedelta(days=i) for i in range(29, -1, -1)]
 
     user_sessions = WorkoutSession.objects.filter(user=user)
     workouts_this_week = user_sessions.filter(started_at__date__gte=start_of_week).count()
@@ -37,7 +273,7 @@ def build_dashboard_stats(user):
             started_at__date__lte=cal_end,
         )
         .select_related('routine')
-        .prefetch_related('exercises__sets')
+        .prefetch_related('exercises__sets', 'exercises__exercise__primary_muscle')
         .order_by('started_at')
     )
 
@@ -53,7 +289,7 @@ def build_dashboard_stats(user):
             activity_dates[d_key] = activity_dates.get(d_key, 0) + 1
         if s_date >= start_of_week:
             week_sessions.append(s)
-        if s_date >= last_7_days[0]:
+        if s_date >= last_30_days[0]:
             calories_burned_by_day[s_date] = calories_burned_by_day.get(s_date, 0) + (s.total_calories() or 0)
 
     total_volume_week = sum(s.total_volume_kg() for s in week_sessions)
@@ -62,6 +298,8 @@ def build_dashboard_stats(user):
     for c in cardio_entries_90d:
         d_str = c.date.strftime('%Y-%m-%d')
         activity_dates[d_str] = activity_dates.get(d_str, 0) + 1
+        if c.session_id is None and c.date >= last_30_days[0]:
+            calories_burned_by_day[c.date] = calories_burned_by_day.get(c.date, 0) + (c.calories or 0)
     cardio_minutes = sum(c.duration_minutes for c in cardio_entries_90d if c.date >= start_of_week)
 
     timeline = TargetTimeline(user)
@@ -70,7 +308,7 @@ def build_dashboard_stats(user):
     nutrition_days_map = {
         nd.date: nd
         for nd in NutritionDay.objects.filter(
-            user=user, date__gte=last_7_days[0], date__lte=last_7_days[-1]
+            user=user, date__gte=last_30_days[0], date__lte=last_30_days[-1]
         ).prefetch_related('meals')
     }
     nutrition_day = nutrition_days_map.get(today)
@@ -139,20 +377,25 @@ def build_dashboard_stats(user):
     target_calories_burned = weekly_calories_burned_target(target)
 
     measurement_waist_by_date = {m.date: m.waist_cm for m in measurements if m.waist_cm is not None}
-    weight_trend = [
-        {
+    weight_trend = []
+    weights_90d_start = max(0, len(weights) - 90)
+    for idx, w in enumerate(weights):
+        if w.date < ninety_days_ago and idx < weights_90d_start:
+            continue
+        window_slice = [float(x.weight_kg) for x in weights[max(0, idx - 6):idx + 1]]
+        rolling_7d = round(sum(window_slice) / len(window_slice), 2) if window_slice else float(w.weight_kg)
+        weight_trend.append({
             'date': w.date.strftime('%Y-%m-%d'),
             'label': w.date.strftime('%b %d'),
             'weight_kg': float(w.weight_kg),
+            'rolling_avg_7d': rolling_7d,
             'waist_cm': float(measurement_waist_by_date[w.date]) if w.date in measurement_waist_by_date else None,
-        }
-        for w in weights[-14:]
-    ]
+        })
 
     recent_sessions = list(
         user_sessions.select_related('routine')
         .prefetch_related('exercises__sets')
-        .order_by('-started_at')[:8]
+        .order_by('-started_at')[:12]
     )[::-1]
     volume_trend = [
         {
@@ -160,6 +403,8 @@ def build_dashboard_stats(user):
             'label': timezone.localtime(s.started_at).strftime('%b %d'),
             'title': s.title or (s.routine.name if s.routine else 'Session'),
             'volume_kg': round(s.total_volume_kg(), 1),
+            'calories_burned': s.total_calories() or 0,
+            'duration_min': round((s.duration_seconds or 0) / 60),
         }
         for s in recent_sessions
     ]
@@ -167,22 +412,26 @@ def build_dashboard_stats(user):
     nutrition_trend = [
         {
             'date': d.strftime('%Y-%m-%d'),
-            'label': d.strftime('%a'),
+            'label': d.strftime('%b %d') if len(last_30_days) > 7 else d.strftime('%a'),
             'calories': nutrition_days_map[d].total_calories() if d in nutrition_days_map else 0,
             'calories_target': timeline.on(d).daily_calories,
             'protein': nutrition_days_map[d].total_protein() if d in nutrition_days_map else 0,
             'protein_target': timeline.on(d).protein_g,
+            'carbs': nutrition_days_map[d].total_carbs() if d in nutrition_days_map else 0,
+            'carbs_target': timeline.on(d).carbs_g,
+            'fat': nutrition_days_map[d].total_fat() if d in nutrition_days_map else 0,
+            'fat_target': timeline.on(d).fat_g,
         }
-        for d in last_7_days
+        for d in last_30_days
     ]
 
     calories_burned_trend = [
         {
             'date': d.strftime('%Y-%m-%d'),
-            'label': d.strftime('%a'),
+            'label': d.strftime('%b %d'),
             'calories_burned': calories_burned_by_day.get(d, 0),
         }
-        for d in last_7_days
+        for d in last_30_days
     ]
 
     pacing_data = calculate_journey_pacing(user, program)
@@ -404,6 +653,11 @@ def build_dashboard_stats(user):
         user, today, ninety_days_ago, activity_dates, weights, daily_logs_map, calendar_days, program_days_map
     )
     account_age_days = (today - user.date_joined.date()).days
+    strength_progression = _build_strength_progression(user, today)
+    muscle_breakdown_30d = _build_muscle_breakdown_30d(cal_sessions, today)
+    weekly_snapshots = _build_weekly_snapshots(
+        user, today, timeline, program, cal_sessions, cardio_entries_90d
+    )
 
     return {
         'streak_days': streak,
@@ -461,6 +715,9 @@ def build_dashboard_stats(user):
         'journey_pacing': pacing_data,
         'weekly_review': weekly_review,
         'weekly_health': weekly_health,
+        'weekly_snapshots': weekly_snapshots,
+        'strength_progression': strength_progression,
+        'muscle_breakdown_30d': muscle_breakdown_30d,
         'adherence': adherence_data,
         'trends': {
             'weight': weight_trend,

@@ -33,6 +33,29 @@ class AuditLog(models.Model):
         ('FEEDBACK_POSTED', 'Trainer Feedback Posted'),
         ('PROGRESS_SHARED', 'Progress Shared'),
         ('PROGRESS_UNSHARED', 'Progress Unshared'),
+        ('USER_UPDATED', 'Edit User Details'),
+        ('USER_DEACTIVATED', 'Deactivate User Account'),
+        ('USER_REACTIVATED', 'Reactivate User Account'),
+        ('USER_ROLE_UPDATED', 'Update Platform Role'),
+        ('USER_SESSIONS_REVOKED', 'Revoke User Sessions'),
+        ('USER_PASSWORD_RESET_SENT', 'Send Password Reset'),
+        ('USER_SUBSCRIPTION_UPDATED', 'Update Personal Subscription'),
+        ('MEMBERSHIP_ASSIGNED', 'Assign Gym Membership'),
+        ('MEMBERSHIP_UPDATED', 'Update Gym Membership'),
+        ('GYM_CREATED', 'Add Gym'),
+        ('GYM_UPDATED', 'Update Gym'),
+        ('GYM_SUSPENDED', 'Suspend Gym'),
+        ('GYM_REACTIVATED', 'Reactivate Gym'),
+        ('GYM_DELETED', 'Delete Gym'),
+        ('EXERCISE_CREATED', 'Add Exercise'),
+        ('EXERCISE_UPDATED', 'Update Exercise'),
+        ('EXERCISE_DELETED', 'Delete Exercise'),
+        ('FOOD_CREATED', 'Add Meal Template'),
+        ('FOOD_UPDATED', 'Update Meal Template'),
+        ('FOOD_DELETED', 'Delete Meal Template'),
+        ('PLAN_CREATED', 'Add Plan'),
+        ('PLAN_UPDATED', 'Update Plan'),
+        ('SETTINGS_UPDATED', 'Update Platform Settings'),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -66,3 +89,59 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"[{self.action}] {self.resource_type}:{self.resource_id} by {self.actor}"
+
+
+class PlatformPlan(UUIDTimeStampedModel):
+    """
+    SaaS subscription tiers configured by Super Admins for gym tenants.
+    """
+    code = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=80, unique=True)
+    price_monthly = models.PositiveIntegerField(default=0)
+    subtitle = models.CharField(max_length=200, blank=True, default='')
+    popular = models.BooleanField(default=False)
+    features = models.JSONField(default=list, blank=True)
+    unsupported_features = models.JSONField(default=list, blank=True)
+    max_members = models.PositiveIntegerField(null=True, blank=True)
+    max_branches = models.PositiveIntegerField(null=True, blank=True)
+    support_tier = models.CharField(max_length=120, blank=True, default='Email support')
+    branding_tier = models.CharField(max_length=120, blank=True, default='FitLog badge')
+    custom_integrations = models.BooleanField(default=False)
+    display_order = models.PositiveSmallIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['display_order', 'price_monthly', 'name']
+
+    def __str__(self):
+        return f"{self.name} (₹{self.price_monthly}/mo)"
+
+
+class PlatformSettings(UUIDTimeStampedModel):
+    """
+    Platform-wide configuration singleton managed by Super Admins.
+    """
+    platform_name = models.CharField(max_length=120, default='FitLog')
+    support_email = models.EmailField(default='support@fitlog.app')
+    default_currency = models.CharField(max_length=30, default='INR (₹)')
+    timezone = models.CharField(max_length=80, default='Asia/Kolkata (GMT+5:30)')
+    maintenance_mode = models.BooleanField(default=False)
+    allow_registrations = models.BooleanField(default=True)
+    enforce_mfa = models.BooleanField(default=True)
+    session_timeout_minutes = models.PositiveIntegerField(default=60)
+    brand_primary_color = models.CharField(max_length=20, default='#10B981')
+    email_from_name = models.CharField(max_length=120, default='FitLog')
+    razorpay_webhook_url = models.URLField(max_length=300, blank=True, default='')
+
+    class Meta:
+        verbose_name_plural = 'Platform settings'
+
+    def __str__(self):
+        return f"PlatformSettings ({self.platform_name})"
+
+    @classmethod
+    def get_solo(cls):
+        obj = cls.objects.first()
+        if obj is None:
+            obj = cls.objects.create()
+        return obj

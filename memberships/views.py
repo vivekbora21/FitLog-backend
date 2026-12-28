@@ -57,8 +57,19 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
             # Members can only view their own membership
             return GymMembership.objects.filter(gym_id=gym_id, user=user).select_related('user', 'gym', 'branch')
 
-        # List all memberships of the authenticated user
-        return GymMembership.objects.filter(user=user).select_related('user', 'gym', 'branch')
+        # List all memberships of the authenticated user; for detail operations
+        # without an explicit ?gym_id= param, also allow active gym staff
+        # (owners/trainers) to resolve memberships in their gyms so
+        # PATCH/DELETE /memberships/<id>/ delegates properly to perform_update.
+        if self.detail:
+            staff_gym_ids = GymMembership.objects.filter(
+                user=user, role__in=['OWNER', 'TRAINER'], status='ACTIVE'
+            ).values_list('gym_id', flat=True)
+            return GymMembership.objects.filter(
+                models.Q(user=user) | models.Q(gym_id__in=staff_gym_ids)
+            ).select_related('user', 'gym', 'branch', 'membership_plan').distinct()
+
+        return GymMembership.objects.filter(user=user).select_related('user', 'gym', 'branch', 'membership_plan')
 
     def perform_create(self, serializer):
         raise PermissionDenied('Memberships can only be created by accepting a valid invitation or self-joining a gym.')
@@ -159,8 +170,10 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
         ).exists()
         if membership.user_id != user.id and not is_owner:
             raise PermissionDenied('You may only change your own membership settings.')
-        # role/status/join_method/etc. are read-only; only privacy
-        # preferences (and, for an owner, the branch tag) may change here.
+        if not is_owner:
+            # Members can update their own privacy toggles, never owner-managed tags.
+            serializer.validated_data.pop('branch', None)
+            serializer.validated_data.pop('membership_plan', None)
         serializer.save(updated_by=user)
 
     def perform_destroy(self, instance):
@@ -216,6 +229,7 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
             models.Q(trainer_membership=membership) | models.Q(client_membership=membership),
             is_active=True,
         ).update(is_active=False)
+        sync_platform_role(membership.user)
 
         AuditLog.objects.create(
             actor=request.user, gym=membership.gym, action='MEMBER_SUSPENDED',
@@ -241,6 +255,12 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
         membership.ended_at = None
         membership.updated_by = request.user
         membership.save(update_fields=['status', 'suspended_at', 'ended_at', 'updated_by', 'updated_at'])
+
+        if membership.role == 'TRAINER':
+            affected_user = membership.user
+            if not affected_user.role_id or affected_user.role.name == Role.USER:
+                affected_user.role, _ = Role.objects.get_or_create(name=Role.TRAINER)
+                affected_user.save(update_fields=['role'])
 
         AuditLog.objects.create(
             actor=request.user, gym=membership.gym, action='MEMBER_REACTIVATED',
@@ -278,6 +298,7 @@ class GymMembershipViewSet(viewsets.ModelViewSet):
             models.Q(trainer_membership=membership) | models.Q(client_membership=membership),
             is_active=True,
         ).update(is_active=False)
+        sync_platform_role(membership.user)
         sync_platform_role(affected_user)
 
         AuditLog.objects.create(
@@ -521,11 +542,21 @@ class GymInvitationViewSet(viewsets.ModelViewSet):
         return GymInvitation.objects.none()
 
     def perform_create(self, serializer):
-        gym_id = serializer.validated_data['gym'].id
+        gym = serializer.validated_data['gym']
+        gym_id = gym.id
         if not GymMembership.objects.filter(
             user=self.request.user, gym_id=gym_id, role='OWNER', status='ACTIVE'
         ).exists():
             raise PermissionDenied('Only an active gym owner can send invitations.')
+        email = (serializer.validated_data.get('email') or '').strip()
+        if GymMembership.objects.filter(
+            gym_id=gym_id, user__email__iexact=email, status='ACTIVE'
+        ).exists():
+            raise ValidationError({'email': 'This user is already an active member of this gym.'})
+        if GymInvitation.objects.filter(
+            gym_id=gym_id, email__iexact=email, status='PENDING', expires_at__gt=timezone.now()
+        ).exists():
+            raise ValidationError({'email': 'A pending invitation has already been sent to this email.'})
         invitation = serializer.save(invited_by=self.request.user)
         # Never persist the bearer token itself in the audit trail — anyone
         # with audit-log read access would otherwise be able to accept the

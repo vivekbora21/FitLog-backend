@@ -6,13 +6,17 @@ class GymMembershipSerializer(serializers.ModelSerializer):
     user = UserSerializer(read_only=True)
     gym_name = serializers.CharField(source='gym.name', read_only=True)
     branch_name = serializers.CharField(source='branch.name', read_only=True, default=None)
+    membership_plan_name = serializers.CharField(source='membership_plan.name', read_only=True, default=None)
+    membership_plan_price_inr = serializers.IntegerField(source='membership_plan.price_inr', read_only=True, default=None)
     created_by_name = serializers.SerializerMethodField()
     updated_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = GymMembership
         fields = [
-            'id', 'user', 'gym', 'gym_name', 'branch', 'branch_name', 'role', 'status',
+            'id', 'user', 'gym', 'gym_name', 'branch', 'branch_name',
+            'membership_plan', 'membership_plan_name', 'membership_plan_price_inr',
+            'role', 'status',
             'join_method', 'suspended_at', 'ended_at', 'removal_reason',
             'created_by_name', 'updated_by_name',
             'share_workouts_with_trainers', 'share_progress_with_trainers',
@@ -22,6 +26,17 @@ class GymMembershipSerializer(serializers.ModelSerializer):
             'user', 'gym', 'role', 'status', 'join_method',
             'suspended_at', 'ended_at', 'removal_reason', 'created_at',
         ]
+
+    def validate(self, attrs):
+        membership = self.instance
+        gym = getattr(membership, 'gym', None)
+        branch = attrs.get('branch')
+        plan = attrs.get('membership_plan')
+        if branch is not None and gym and branch.gym_id != gym.id:
+            raise serializers.ValidationError({'branch': 'Branch does not belong to this gym.'})
+        if plan is not None and gym and plan.gym_id != gym.id:
+            raise serializers.ValidationError({'membership_plan': 'Membership plan does not belong to this gym.'})
+        return attrs
 
     def get_created_by_name(self, obj):
         return obj.created_by.get_full_name() or obj.created_by.email if obj.created_by else None
@@ -53,6 +68,10 @@ class TrainerClientAssignmentSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('The trainer must be an active trainer or owner.')
         if client.status != 'ACTIVE' or client.role != 'MEMBER':
             raise serializers.ValidationError('The client must be an active gym member.')
+        if self.instance is None and TrainerClientAssignment.objects.filter(
+            trainer_membership=trainer, client_membership=client, is_active=True
+        ).exists():
+            raise serializers.ValidationError('This trainer is already actively assigned to this member.')
         return attrs
 
     def get_trainer_name(self, obj):

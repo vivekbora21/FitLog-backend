@@ -1,5 +1,8 @@
 from rest_framework import serializers
-from .models import Gym, GymBranch, GymEquipment, GymOpeningHours, GymHoliday
+from .models import (
+    Gym, GymBranch, GymEquipment, GymOpeningHours, GymHoliday,
+    GymMembershipPlan, GymCheckIn,
+)
 
 class GymBranchSerializer(serializers.ModelSerializer):
     """Nested shape embedded in GymSerializer.branches."""
@@ -38,10 +41,11 @@ class GymSerializer(serializers.ModelSerializer):
             'id', 'name', 'slug', 'description', 'address', 'city',
             'phone', 'email', 'logo_url', 'business_type', 'website',
             'country', 'state', 'postal_code', 'facilities', 'allow_open_join',
-            'branches', 'equipment', 'members_count', 'created_at',
+            'status', 'plan', 'branches', 'equipment', 'members_count', 'created_at',
         ]
         # The view derives the slug from the name, so it's never client-supplied.
-        read_only_fields = ['slug']
+        # status & plan are platform-admin-managed fields.
+        read_only_fields = ['slug', 'status', 'plan']
 
     def get_members_count(self, obj):
         annotated = getattr(obj, 'active_members_count', None)
@@ -107,3 +111,80 @@ class GymHolidaySerializer(serializers.ModelSerializer):
     class Meta:
         model = GymHoliday
         fields = ['id', 'gym', 'date', 'label']
+
+
+class GymMembershipPlanSerializer(serializers.ModelSerializer):
+    members_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GymMembershipPlan
+        fields = [
+            'id', 'gym', 'name', 'description', 'price_inr',
+            'duration_days', 'duration_label', 'features', 'is_active',
+            'members_count', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'members_count', 'created_at', 'updated_at']
+
+    def get_members_count(self, obj):
+        annotated = getattr(obj, 'active_members_count', None)
+        if annotated is not None:
+            return annotated
+        return obj.memberships.filter(status='ACTIVE', role='MEMBER').count()
+
+    def validate_name(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError('Plan name cannot be blank.')
+        return cleaned
+
+    def validate(self, attrs):
+        gym = attrs.get('gym', getattr(self.instance, 'gym', None))
+        name = attrs.get('name', getattr(self.instance, 'name', None))
+        if gym and name:
+            qs = GymMembershipPlan.objects.filter(gym=gym, name__iexact=name)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError({'name': 'A membership plan with this name already exists for this gym.'})
+        return attrs
+
+
+class GymCheckInSerializer(serializers.ModelSerializer):
+    member_name = serializers.SerializerMethodField()
+    member_email = serializers.EmailField(source='membership.user.email', read_only=True)
+    branch_name = serializers.CharField(source='branch.name', read_only=True, default=None)
+    recorded_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GymCheckIn
+        fields = [
+            'id', 'gym', 'branch', 'branch_name', 'membership',
+            'member_name', 'member_email', 'checked_in_at', 'checked_out_at',
+            'recorded_by', 'recorded_by_name', 'notes', 'created_at',
+        ]
+        read_only_fields = [
+            'id', 'branch_name', 'member_name', 'member_email',
+            'checked_out_at', 'recorded_by', 'recorded_by_name', 'created_at',
+        ]
+
+    def get_member_name(self, obj):
+        u = obj.membership.user
+        return u.get_full_name() or u.email
+
+    def get_recorded_by_name(self, obj):
+        if not obj.recorded_by:
+            return None
+        return obj.recorded_by.get_full_name() or obj.recorded_by.email
+
+    def validate(self, attrs):
+        gym = attrs.get('gym', getattr(self.instance, 'gym', None))
+        membership = attrs.get('membership', getattr(self.instance, 'membership', None))
+        branch = attrs.get('branch', getattr(self.instance, 'branch', None))
+        if membership and gym:
+            if membership.gym_id != gym.id:
+                raise serializers.ValidationError({'membership': 'Membership does not belong to this gym.'})
+            if membership.status != 'ACTIVE':
+                raise serializers.ValidationError({'membership': 'Only active memberships can check in.'})
+        if branch and gym and branch.gym_id != gym.id:
+            raise serializers.ValidationError({'branch': 'Branch does not belong to this gym.'})
+        return attrs

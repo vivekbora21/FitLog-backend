@@ -54,6 +54,13 @@ class GymMembership(UUIDTimeStampedModel):
         blank=True,
         related_name='memberships'
     )
+    membership_plan = models.ForeignKey(
+        'gyms.GymMembershipPlan',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='memberships'
+    )
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='MEMBER')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ACTIVE')
     join_method = models.CharField(max_length=20, choices=JOIN_METHOD_CHOICES, default='SELF_JOIN')

@@ -209,3 +209,100 @@ class GymProfileExtendedFieldsTests(TestCase):
 
         delete_res = self.client.delete(f'/api/gym-holidays/{holiday_id}/')
         self.assertEqual(delete_res.status_code, 204)
+
+
+class GymOwnerFlowTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email='flow-owner@example.com', username='flow_owner', password='OwnerPass123!'
+        )
+        self.trainer = User.objects.create_user(
+            email='flow-trainer@example.com', username='flow_trainer', password='TrainerPass123!'
+        )
+        self.member = User.objects.create_user(
+            email='flow-member@example.com', username='flow_member', password='MemberPass123!'
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.post('/api/gyms/', {
+            'name': 'Flow Fitness', 'address': '100 Main Rd', 'city': 'Pune',
+        }, format='json')
+        self.gym_id = res.data['id']
+
+        from memberships.models import GymMembership
+        trainer_role, _ = Role.objects.get_or_create(name=Role.TRAINER)
+        self.trainer.role = trainer_role
+        self.trainer.save(update_fields=['role'])
+        self.trainer_membership = GymMembership.objects.create(
+            user=self.trainer, gym_id=self.gym_id, role='TRAINER', status='ACTIVE',
+        )
+        self.member_membership = GymMembership.objects.create(
+            user=self.member, gym_id=self.gym_id, role='MEMBER', status='ACTIVE',
+        )
+
+    def test_plans_checkins_and_analytics_end_to_end(self):
+        # Owner creates membership plan
+        plan_res = self.client.post('/api/gym-plans/', {
+            'gym': self.gym_id,
+            'name': 'Monthly Pro',
+            'price_inr': 2500,
+            'duration_days': 30,
+            'duration_label': 'Monthly',
+            'features': ['Gym access', 'Trainer check-in'],
+        }, format='json')
+        self.assertEqual(plan_res.status_code, 201, plan_res.data)
+        plan_id = plan_res.data['id']
+
+        # Owner assigns plan to member
+        patch_res = self.client.patch(f'/api/memberships/{self.member_membership.id}/', {
+            'membership_plan': plan_id,
+        }, format='json')
+        self.assertEqual(patch_res.status_code, 200, patch_res.data)
+        self.assertEqual(patch_res.data['membership_plan_name'], 'Monthly Pro')
+
+        # Member cannot create plan or assign own plan
+        member_client = APIClient()
+        member_client.force_authenticate(user=self.member)
+        self.assertEqual(member_client.post('/api/gym-plans/', {
+            'gym': self.gym_id, 'name': 'Hack Plan', 'price_inr': 1,
+        }, format='json').status_code, 403)
+
+        # Check-in and check-out flow
+        checkin_res = self.client.post('/api/gym-checkins/', {
+            'gym': self.gym_id, 'membership': str(self.member_membership.id),
+        }, format='json')
+        self.assertEqual(checkin_res.status_code, 201, checkin_res.data)
+        checkin_id = checkin_res.data['id']
+
+        checkout_res = self.client.post(f'/api/gym-checkins/{checkin_id}/checkout/')
+        self.assertEqual(checkout_res.status_code, 200)
+        self.assertIsNotNone(checkout_res.data['checked_out_at'])
+
+        # Analytics reflects live members, trainers, revenue, and today's check-in
+        analytics_res = self.client.get(f'/api/gyms/{self.gym_id}/analytics/?days=30')
+        self.assertEqual(analytics_res.status_code, 200, analytics_res.data)
+        self.assertEqual(analytics_res.data['kpi']['active_members'], 1)
+        self.assertEqual(analytics_res.data['kpi']['active_trainers'], 1)
+        self.assertEqual(analytics_res.data['kpi']['todays_checkins'], 1)
+        self.assertEqual(analytics_res.data['kpi']['estimated_monthly_revenue_inr'], 2500)
+
+    def test_trainer_suspend_reactivate_and_gym_delete_syncs_roles(self):
+        # Suspend trainer downgrades platform role
+        suspend_res = self.client.post(f'/api/memberships/{self.trainer_membership.id}/suspend/')
+        self.assertEqual(suspend_res.status_code, 200)
+        self.trainer.refresh_from_db()
+        self.assertEqual(self.trainer.role.name, Role.USER)
+
+        # Reactivate trainer restores TRAINER platform role
+        reactivate_res = self.client.post(f'/api/memberships/{self.trainer_membership.id}/reactivate/')
+        self.assertEqual(reactivate_res.status_code, 200)
+        self.trainer.refresh_from_db()
+        self.assertEqual(self.trainer.role.name, Role.TRAINER)
+
+        # Deleting the gym downgrades both owner and trainer back to USER
+        del_res = self.client.delete(f'/api/gyms/{self.gym_id}/')
+        self.assertEqual(del_res.status_code, 204)
+        self.owner.refresh_from_db()
+        self.trainer.refresh_from_db()
+        self.assertEqual(self.owner.role.name, Role.USER)
+        self.assertEqual(self.trainer.role.name, Role.USER)

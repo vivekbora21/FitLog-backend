@@ -9,8 +9,18 @@ from users.views import (
     RegisterView, LoginView, LogoutView, MeView, ChangePasswordView,
     PasswordResetRequestView, PasswordResetConfirmView, DeleteAccountView, ExportUserDataView,
 )
-from users.admin_views import AdminUserListView, AdminUserDetailView, AdminRoleListView
-from gyms.views import GymViewSet, GymBranchViewSet, GymHolidayViewSet
+from users.admin_views import (
+    AdminUserListView, AdminUserDetailView, AdminRoleListView,
+    AdminUserAssignGymView, AdminUserRevokeSessionsView, AdminUserSendPasswordResetView,
+)
+from core.admin_views import (
+    AdminOverviewView, AdminGymListCreateView, AdminGymDetailView,
+    AdminPlanListCreateView, AdminPlanDetailView,
+    AdminExerciseListCreateView, AdminExerciseDetailView,
+    AdminFoodListCreateView, AdminFoodDetailView,
+    AdminAuditLogListView, AdminSettingsView,
+)
+from gyms.views import GymViewSet, GymBranchViewSet, GymHolidayViewSet, GymPlanViewSet, GymCheckInViewSet
 from memberships.views import (
     GymMembershipViewSet, TrainerClientViewSet, GymInvitationViewSet,
     GymJoinRequestViewSet, AcceptInvitationView, DeclineInvitationView,
@@ -28,6 +38,8 @@ router = DefaultRouter()
 router.register(r'gyms', GymViewSet, basename='gym')
 router.register(r'gym-branches', GymBranchViewSet, basename='gym-branch')
 router.register(r'gym-holidays', GymHolidayViewSet, basename='gym-holiday')
+router.register(r'gym-plans', GymPlanViewSet, basename='gym-plan')
+router.register(r'gym-checkins', GymCheckInViewSet, basename='gym-checkin')
 router.register(r'memberships', GymMembershipViewSet, basename='membership')
 router.register(r'trainer-clients', TrainerClientViewSet, basename='trainer-client')
 router.register(r'invitations', GymInvitationViewSet, basename='invitation')
@@ -66,9 +78,23 @@ urlpatterns = [
     path('api/auth/export-data/', ExportUserDataView.as_view(), name='export_user_data'),
 
     # Admin Portal Endpoints
+    path('api/admin/overview/', AdminOverviewView.as_view(), name='admin_overview'),
+    path('api/admin/gyms/', AdminGymListCreateView.as_view(), name='admin_gym_list'),
+    path('api/admin/gyms/<uuid:pk>/', AdminGymDetailView.as_view(), name='admin_gym_detail'),
     path('api/admin/users/', AdminUserListView.as_view(), name='admin_user_list'),
     path('api/admin/users/<int:pk>/', AdminUserDetailView.as_view(), name='admin_user_detail'),
+    path('api/admin/users/<int:pk>/memberships/', AdminUserAssignGymView.as_view(), name='admin_user_assign_gym'),
+    path('api/admin/users/<int:pk>/revoke-sessions/', AdminUserRevokeSessionsView.as_view(), name='admin_user_revoke_sessions'),
+    path('api/admin/users/<int:pk>/send-password-reset/', AdminUserSendPasswordResetView.as_view(), name='admin_user_send_password_reset'),
     path('api/admin/roles/', AdminRoleListView.as_view(), name='admin_role_list'),
+    path('api/admin/plans/', AdminPlanListCreateView.as_view(), name='admin_plan_list'),
+    path('api/admin/plans/<uuid:pk>/', AdminPlanDetailView.as_view(), name='admin_plan_detail'),
+    path('api/admin/exercises/', AdminExerciseListCreateView.as_view(), name='admin_exercise_list'),
+    path('api/admin/exercises/<uuid:pk>/', AdminExerciseDetailView.as_view(), name='admin_exercise_detail'),
+    path('api/admin/foods/', AdminFoodListCreateView.as_view(), name='admin_food_list'),
+    path('api/admin/foods/<uuid:pk>/', AdminFoodDetailView.as_view(), name='admin_food_detail'),
+    path('api/admin/audit-logs/', AdminAuditLogListView.as_view(), name='admin_audit_log_list'),
+    path('api/admin/settings/', AdminSettingsView.as_view(), name='admin_settings'),
 
     # Custom Domain Actions
     path('api/invitations/<uuid:token>/accept/', AcceptInvitationView.as_view(), name='accept_invitation'),

@@ -1,7 +1,21 @@
+from django.conf import settings
 from django.db import models
+from django.utils import timezone
 from core.models import UUIDTimeStampedModel
 
 class Gym(UUIDTimeStampedModel):
+    STATUS_CHOICES = [
+        ('ACTIVE', 'Active'),
+        ('TRIAL', 'Trial'),
+        ('PAST_DUE', 'Past due'),
+        ('SUSPENDED', 'Suspended'),
+    ]
+    PLAN_CHOICES = [
+        ('STARTER', 'Starter'),
+        ('GROWTH', 'Growth'),
+        ('PRO', 'Pro'),
+    ]
+
     name = models.CharField(max_length=150)
     slug = models.SlugField(max_length=150, unique=True)
     description = models.TextField(blank=True, default='')
@@ -25,6 +39,11 @@ class Gym(UUIDTimeStampedModel):
     # created instead and must be approved by an owner before a membership
     # exists.
     allow_open_join = models.BooleanField(default=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ACTIVE')
+    plan = models.CharField(max_length=20, choices=PLAN_CHOICES, default='STARTER')
+    monthly_price_inr = models.PositiveIntegerField(default=0)
+    billing_cycle = models.CharField(max_length=20, default='Monthly')
+    next_renewal = models.DateField(null=True, blank=True)
 
     def __str__(self):
         return self.name
@@ -94,3 +113,45 @@ class GymEquipment(UUIDTimeStampedModel):
 
     def __str__(self):
         return f"{self.name} ({self.gym.name})"
+
+
+class GymMembershipPlan(UUIDTimeStampedModel):
+    gym = models.ForeignKey(Gym, on_delete=models.CASCADE, related_name='membership_plans')
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True, default='')
+    price_inr = models.PositiveIntegerField(default=0)
+    duration_days = models.PositiveIntegerField(default=30)
+    duration_label = models.CharField(max_length=50, default='Monthly')
+    features = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['price_inr', 'name']
+        constraints = [
+            models.UniqueConstraint(fields=['gym', 'name'], name='unique_gym_membership_plan_name'),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.gym.name})"
+
+
+class GymCheckIn(UUIDTimeStampedModel):
+    gym = models.ForeignKey(Gym, on_delete=models.CASCADE, related_name='check_ins')
+    branch = models.ForeignKey(GymBranch, on_delete=models.SET_NULL, null=True, blank=True, related_name='check_ins')
+    membership = models.ForeignKey('memberships.GymMembership', on_delete=models.CASCADE, related_name='check_ins')
+    checked_in_at = models.DateTimeField(default=timezone.now)
+    checked_out_at = models.DateTimeField(null=True, blank=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recorded_check_ins',
+    )
+    notes = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-checked_in_at']
+
+    def __str__(self):
+        return f"{self.membership.user.email} check-in @ {self.gym.name}"
